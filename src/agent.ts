@@ -1,0 +1,407 @@
+/*
+ * Режим рабочей папки (агент): описания инструментов для модели и подписи действий для чата.
+ * Выполняет инструменты помощник (server/agent.ts) — строго внутри выбранной папки.
+ */
+import type { ApiMessage, ApiTool, StoredMessage, ToolRun } from './api/types';
+
+/** Сколько раз подряд модель может вызвать инструменты в одном ответе. */
+export const MAX_AGENT_STEPS = 30;
+
+/** Инструменты, после которых меняются файлы, — их пользователь может подтверждать. */
+/** Меняют файлы — спрашиваем «Записать?» (настройка «Спрашивать перед записью файлов»); их можно откатить. */
+export const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'delete_file', 'move_file', 'make_presentation', 'make_document', 'make_spreadsheet']);
+/** Команды терминала — спрашиваем «Выполнить?» (настройка «Спрашивать перед командами»). */
+export const COMMAND_TOOLS = new Set(['run_command']);
+
+const str = (description: string) => ({ type: 'string', description });
+
+/** Описания коротко: каждое слово съедает контекст (всего ~16 тыс. токенов). */
+const rowsArr = (description: string) => ({ type: 'array', description, items: { type: 'array', items: { type: 'string' } } });
+
+/** Документы: презентация, Word/PDF, Excel. Есть и в обычном чате (файл ложится в Документы\Synapane\Файлы). */
+export const DOC_TOOLS: ApiTool[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'make_presentation',
+      description: 'Сделать презентацию PowerPoint (.pptx). Первый слайд — титульный из title и subtitle.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('Имя файла, например Фотосинтез.pptx'),
+          title: str('Название презентации'),
+          subtitle: str('Подзаголовок: кто, для чего'),
+          theme: { type: 'string', enum: ['light', 'dark'] },
+          slides: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: str('Заголовок слайда'),
+                bullets: { type: 'array', items: { type: 'string' }, description: '3–6 коротких пунктов' },
+                text: str('Абзац текста (необязательно)'),
+                table: rowsArr('Таблица (необязательно): первая строка — заголовки'),
+              },
+              required: ['title'],
+            },
+          },
+        },
+        required: ['title', 'slides'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'make_document',
+      description: 'Сделать документ: Word (.docx) или PDF — реферат, доклад, эссе, отчёт, лабораторная.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('Имя файла, например Реферат.docx'),
+          format: { type: 'string', enum: ['docx', 'pdf'] },
+          title: str('Заголовок документа'),
+          blocks: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                type: { type: 'string', enum: ['heading', 'paragraph', 'bullets', 'numbered', 'table', 'pagebreak'] },
+                text: str('Текст заголовка или абзаца'),
+                level: { type: 'number', description: 'Уровень заголовка 1–3' },
+                items: { type: 'array', items: { type: 'string' }, description: 'Пункты списка' },
+                rows: rowsArr('Строки таблицы, первая — заголовки'),
+              },
+              required: ['type'],
+            },
+          },
+        },
+        required: ['title', 'blocks'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'make_spreadsheet',
+      description: 'Сделать таблицу Excel (.xlsx). Первая строка листа — заголовки. Формулы — строкой с =, например =SUM(B2:B9).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('Имя файла, например Бюджет.xlsx'),
+          sheets: {
+            type: 'array',
+            items: { type: 'object', properties: { name: str('Имя листа'), rows: rowsArr('Строки листа') }, required: ['rows'] },
+          },
+        },
+        required: ['sheets'],
+      },
+    },
+  },
+];
+
+export const AGENT_TOOLS: ApiTool[] = [
+  ...DOC_TOOLS,
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'Список файлов и папок в рабочей папке (вглубь до 4 уровней).',
+      parameters: { type: 'object', properties: { path: str('Подпапка; по умолчанию вся рабочая папка') } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Прочитать текстовый файл. Длинный файл отдаётся частями: offset и limit — в строках.',
+      parameters: {
+        type: 'object',
+        properties: { path: str('Путь к файлу'), offset: { type: 'integer' }, limit: { type: 'integer' } },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Создать файл или перезаписать его целиком. Нужные папки создаются сами.',
+      parameters: {
+        type: 'object',
+        properties: { path: str('Путь к файлу, например index.html или css/style.css'), content: str('Полный текст файла') },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Заменить кусок текста в файле. old_text должен дословно и один раз встречаться в файле.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: str('Путь к файлу'),
+          old_text: str('Точный кусок из файла, с отступами'),
+          new_text: str('Чем заменить'),
+          replace_all: { type: 'boolean', description: 'Заменить все совпадения' },
+        },
+        required: ['path', 'old_text', 'new_text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delete_file',
+      description: 'Удалить файл.',
+      parameters: { type: 'object', properties: { path: str('Путь к файлу') }, required: ['path'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'move_file',
+      description: 'Переименовать или перенести файл или папку.',
+      parameters: { type: 'object', properties: { from: str('Откуда'), to: str('Куда (новый путь)') }, required: ['from', 'to'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description:
+        'Выполнить команду PowerShell в рабочей папке: npm, npx, node, python, pip, git и др. Есть интернет (npm install работает). Вопросы команды не задают — передавай все ответы флагами.',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: str('Команда, например: npm install'),
+          cwd: str('Подпапка, где выполнить (необязательно), например my-app'),
+          background: {
+            type: 'boolean',
+            description: 'true — для того, что работает постоянно (npm run dev, сервер): запустить в фоне и вернуть адрес',
+          },
+          timeout: { type: 'number', description: 'Сколько секунд ждать (по умолчанию 120, максимум 600)' },
+        },
+        required: ['command'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_output',
+      description: 'Новый вывод фоновой команды (ошибки dev-сервера и т.п.).',
+      parameters: { type: 'object', properties: { id: str('id фоновой команды, например bg1') }, required: ['id'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'stop_command',
+      description: 'Остановить фоновую команду.',
+      parameters: { type: 'object', properties: { id: str('id фоновой команды') }, required: ['id'] },
+    },
+  },
+];
+
+/** Аргументы вызова; кривой JSON — пустой объект. */
+export function parseArgs(raw: string): Record<string, unknown> {
+  try {
+    const v = JSON.parse(raw || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Путь из недописанных аргументов (пока модель ещё пишет вызов). */
+function partialPath(raw: string): string | undefined {
+  return /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw)?.[1]?.replace(/\\\\/g, '\\');
+}
+
+/** Путь файла вызова (в том числе из недописанных аргументов). */
+export function runPath(r: ToolRun): string {
+  const a = parseArgs(r.arguments);
+  return (typeof a.path === 'string' && a.path) || partialPath(r.arguments) || '';
+}
+
+export const plural = (n: number, one: string, few: string, many: string) => {
+  const a = n % 10;
+  const b = n % 100;
+  return `${n} ${a === 1 && b !== 11 ? one : a >= 2 && a <= 4 && (b < 10 || b >= 20) ? few : many}`;
+};
+const lines = (n: number) => plural(n, 'строка', 'строки', 'строк');
+
+export type ToolKind = 'list' | 'read' | 'write' | 'edit' | 'delete' | 'move' | 'command' | 'output' | 'stop' | 'doc' | 'other';
+const KINDS: Record<string, ToolKind> = {
+  list_files: 'list',
+  read_file: 'read',
+  write_file: 'write',
+  edit_file: 'edit',
+  delete_file: 'delete',
+  move_file: 'move',
+  run_command: 'command',
+  read_output: 'output',
+  stop_command: 'stop',
+  make_presentation: 'doc',
+  make_document: 'doc',
+  make_spreadsheet: 'doc',
+};
+export function toolKind(name: string): ToolKind {
+  return KINDS[name] ?? 'other';
+}
+
+/** Команда для подписи: одна строка, не длиннее 70 символов. */
+export function shortCommand(cmd: string): string {
+  const one = cmd.replace(/\s+/g, ' ').trim();
+  return one.length > 70 ? one.slice(0, 68) + '…' : one;
+}
+/** Команда из недописанных аргументов. */
+function partialCommand(raw: string): string | undefined {
+  return /"command"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(raw)?.[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+}
+
+/** Подпись строки действия в чате: «Создал index.html» и справа «48 строк». */
+export function describeRun(r: ToolRun): { title: string; meta?: string } {
+  const a = parseArgs(r.arguments);
+  const p = (typeof a.path === 'string' && a.path) || partialPath(r.arguments) || '';
+  const file = p || 'файл';
+  const where = p && p !== '.' ? ` в ${p}` : '';
+  const kind = toolKind(r.name);
+  const firstLine = (r.output ?? '').split('\n')[0];
+  const i = r.info ?? {};
+  if (kind === 'command' || kind === 'output' || kind === 'stop') {
+    const cmd = shortCommand((typeof a.command === 'string' && a.command) || partialCommand(r.arguments) || '');
+    const id = typeof a.id === 'string' ? a.id : '';
+    const code = i.exitCode;
+    if (kind === 'output') return { title: r.status === 'running' ? `Смотрю вывод ${id}…` : `Посмотрел вывод ${id}`, meta: i.url };
+    if (kind === 'stop') return { title: r.status === 'error' ? `Не удалось остановить ${id}` : `Остановил ${id}` };
+    // В «Авто» спрашиваем не всё — пишем, чем команда насторожила («удаляет файлы»)
+    if (r.status === 'pending') return { title: `Выполнить ${cmd}?`, meta: r.askReason };
+    if (r.status === 'queued') return { title: `Выполнить ${cmd}`, meta: 'следом' };
+    if (r.status === 'denied') return { title: `Не выполнил ${cmd}`, meta: 'отклонено' };
+    if (r.status === 'stopped') return { title: `Остановлено: ${cmd}` };
+    if (r.status === 'running') return { title: `Выполняю ${cmd}…` };
+    if (r.status === 'error') return { title: `Ошибка: ${cmd}`, meta: code !== undefined ? `код ${code}` : undefined };
+    if (i.processId && i.url) return { title: `Запустил ${cmd}`, meta: i.url.replace(/^https?:\/\//, '') };
+    if (i.processId) return { title: `Запустил в фоне ${cmd}` };
+    return { title: `Выполнил ${cmd}` };
+  }
+  if (kind === 'doc') {
+    const what = r.name === 'make_presentation' ? 'презентацию' : r.name === 'make_spreadsheet' ? 'таблицу' : 'документ';
+    const name = i.file || (typeof a.path === 'string' && a.path) || (typeof a.title === 'string' && a.title) || '';
+    const detail = /\(([^)]+)\)\.?$/.exec(r.output ?? '')?.[1];
+    if (r.status === 'pending') return { title: `Сделать ${what}${name ? ' ' + name : ''}?` };
+    if (r.status === 'queued') return { title: `Сделать ${what}`, meta: 'следом' };
+    if (r.status === 'denied') return { title: `Не сделал ${what}`, meta: 'отклонено' };
+    if (r.status === 'stopped') return { title: `Остановлено: ${what}` };
+    if (r.status === 'running') return { title: `Делаю ${what}${name ? ' ' + name : ''}…` };
+    if (r.status === 'error') return { title: `Не удалось сделать ${what}`, meta: firstLine.slice(0, 58) };
+    return { title: `${i.created === false ? 'Перезаписал' : 'Создал'} ${name}`, meta: detail };
+  }
+  if (kind === 'delete' || kind === 'move') {
+    const what = kind === 'move' ? `${String(a.from ?? '')} → ${String(a.to ?? '')}` : file;
+    if (r.status === 'pending') return { title: kind === 'move' ? `Переименовать ${what}?` : `Удалить ${what}?` };
+    if (r.status === 'queued') return { title: kind === 'move' ? `Переименовать ${what}` : `Удалить ${what}`, meta: 'следом' };
+    if (r.status === 'denied') return { title: kind === 'move' ? `Не переименовал ${what}` : `Не удалил ${what}`, meta: 'отклонено' };
+    if (r.status === 'stopped') return { title: `Остановлено: ${what}` };
+    if (r.status === 'running') return { title: kind === 'move' ? `Переименовываю ${what}…` : `Удаляю ${what}…` };
+    if (r.status === 'error') return { title: kind === 'move' ? `Не удалось переименовать ${what}` : `Не удалось удалить ${what}`, meta: firstLine.slice(0, 58) };
+    return { title: kind === 'move' ? `Переименовал ${what}` : `Удалил ${what}` };
+  }
+  if (r.status === 'error') {
+    const verb = { list: 'посмотреть файлы' + where, read: 'прочитать ' + file, write: 'записать ' + file, edit: 'изменить ' + file }[kind as 'list'] ?? r.name;
+    return { title: `Не удалось ${verb}`, meta: firstLine.length > 60 ? firstLine.slice(0, 58) + '…' : firstLine };
+  }
+  if (r.status === 'denied') return { title: kind === 'edit' ? `Не изменил ${file}` : `Не записал ${file}`, meta: 'отклонено' };
+  if (r.status === 'stopped') return { title: `Остановлено: ${kind === 'list' ? 'файлы' : file}` };
+  if (r.status === 'queued') {
+    const verb = { list: 'Посмотреть файлы', read: 'Прочитать ' + file, write: 'Записать ' + file, edit: 'Изменить ' + file }[kind as 'list'] ?? r.name;
+    return { title: verb, meta: 'следом' };
+  }
+  if (r.status === 'pending') {
+    const n = typeof a.content === 'string' ? a.content.split('\n').length : 0;
+    return kind === 'edit' ? { title: `Изменить ${file}?` } : { title: `Записать ${file}?`, meta: n ? lines(n) : undefined };
+  }
+  if (r.status === 'running') {
+    // Пока модель пишет файл, считаем строки прямо в недописанных аргументах
+    const n = (r.arguments.match(/\\n/g)?.length ?? 0) + 1;
+    if (kind === 'write') return { title: `Пишу ${file}…`, meta: n > 1 ? lines(n) : undefined };
+    if (kind === 'edit') return { title: `Изменяю ${file}…` };
+    if (kind === 'read') return { title: `Читаю ${file}…` };
+    if (kind === 'list') return { title: 'Смотрю файлы…' };
+    return { title: `${r.name}…` };
+  }
+  if (kind === 'list') return { title: 'Посмотрел файлы' + where, meta: i.entries !== undefined ? plural(i.entries, 'запись', 'записи', 'записей') : undefined };
+  if (kind === 'read') return { title: `Прочитал ${file}`, meta: i.lines !== undefined ? lines(i.lines) : undefined };
+  if (kind === 'write') return { title: `${i.created === false ? 'Перезаписал' : 'Создал'} ${file}`, meta: i.lines !== undefined ? lines(i.lines) : undefined };
+  if (kind === 'edit') return { title: `Изменил ${file}`, meta: i.replaced ? plural(i.replaced, 'замена', 'замены', 'замен') : undefined };
+  return { title: r.name };
+}
+
+/** Что уходит модели в ответ на вызов, у которого нет результата (стоп, отказ). */
+function outputFor(r: ToolRun): string {
+  if (r.output) return r.output;
+  if (r.status === 'denied') return 'Пользователь не разрешил это действие.';
+  return 'Остановлено пользователем.';
+}
+
+/**
+ * Шаги агента → сообщения для модели (assistant с tool_calls + ответы tool).
+ * В прошлых ответах (compact) прячем содержимое записанных и прочитанных файлов — оно устарело
+ * и съедает контекст; модель при надобности перечитает файл.
+ */
+export function agentApiMessages(m: StoredMessage, compactAll: boolean | number): ApiMessage[] {
+  const out: ApiMessage[] = [];
+  const steps = m.steps ?? [];
+  // Число — «сжать всё, кроме последних N шагов» (память кончается посреди долгого ответа агента)
+  const keep = typeof compactAll === 'number' ? compactAll : compactAll ? 0 : Infinity;
+  for (const [i, s] of steps.entries()) {
+    const compact = i < steps.length - keep;
+    out.push({
+      role: 'assistant',
+      content: s.content,
+      tool_calls: s.calls.map((c) => {
+        const a = parseArgs(c.arguments);
+        if (compact && c.name === 'write_file' && typeof a.content === 'string')
+          a.content = `(${lines(a.content.split('\n').length)} — текст скрыт, перечитай файл, если нужно)`;
+        return { id: c.id, type: 'function' as const, function: { name: c.name, arguments: JSON.stringify(a) } };
+      }),
+    });
+    for (const c of s.calls) {
+      let content = outputFor(c);
+      if (compact && c.name === 'read_file' && c.status === 'done')
+        content = content.split('\n')[0] + '\n(текст скрыт — перечитай файл, если нужно)';
+      // Старый вывод команд: хватит конца (там итог или ошибка)
+      if (compact && (c.name === 'run_command' || c.name === 'read_output') && content.length > 800)
+        content = '…' + content.slice(-800);
+      out.push({ role: 'tool', tool_call_id: c.id, content });
+    }
+  }
+  if (m.content || !m.steps?.length) out.push({ role: 'assistant', content: m.content });
+  return out;
+}
+
+/** Сколько символов занимает ответ вместе с шагами агента (для окна «Контекст»). */
+export function agentChars(m: StoredMessage): number {
+  let n = 0;
+  for (const s of m.steps ?? []) {
+    n += s.content.length + 8;
+    for (const c of s.calls) n += c.arguments.length + (c.output?.length ?? 0) + 40;
+  }
+  return n;
+}
+
+/** Короткое имя папки из полного пути. */
+export function folderName(p: string): string {
+  return p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
+}
+
+/** Ключ папки в адресе просмотра /preview/<ключ>/… — та же формула, что у помощника (server/agent.ts, folderKey). */
+export function previewKey(folder: string): string {
+  let h = 0;
+  for (const ch of folder.replace(/[\\/]+$/, '').toLowerCase()) h = (Math.imul(h, 31) + ch.charCodeAt(0)) | 0;
+  return (h >>> 0).toString(36);
+}

@@ -1,0 +1,6 @@
+node_modules
+dist
+# Личные данные: чаты, настройки, пути к модели, журналы
+data
+.ui-backup/
+.claude/

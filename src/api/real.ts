@@ -1,0 +1,139 @@
+/*
+ * Настоящий «бэкенд»: помощник Synapane на этом же компьютере (server/index.ts).
+ * Тот же интерфейс SynapaneApi, что и у заглушки, — остальной код разницы не замечает.
+ */
+import type { GpuInfo, ModelStatus, SetupInfo, SynapaneApi } from './types';
+import { withDefaults } from './types';
+import { previewKey } from '../agent';
+
+/** Помощник не отвечает вовсе (выключен) — говорим по-человечески. */
+const OFFLINE = 'Synapane не отвечает. Если окно долго было закрыто — запустите ярлык Synapane заново.';
+
+async function request(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') throw e;
+    throw new Error(OFFLINE);
+  }
+}
+
+async function call<T>(url: string, init?: RequestInit): Promise<T> {
+  const r = await request(url, init);
+  if (!r.ok) {
+    const body = await r.json().catch(() => null);
+    throw new Error(body?.error ?? `Ошибка ${r.status}`);
+  }
+  return r.json();
+}
+
+const put = (url: string, data: unknown) =>
+  call<void>(url, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+const del = (url: string) => call<void>(url, { method: 'DELETE' });
+const enc = encodeURIComponent;
+
+export const realApi: SynapaneApi = {
+  async getStatus(): Promise<ModelStatus> {
+    try {
+      return await call<ModelStatus>('/api/status');
+    } catch {
+      return { state: 'loading', message: 'Жду помощника Synapane…' };
+    }
+  },
+
+  async chatCompletions(req, signal) {
+    const r = await request('/api/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(req),
+      signal,
+    });
+    if (!r.ok || !r.body) {
+      const body = await r.json().catch(() => null);
+      throw new Error(body?.error ?? `Ошибка ${r.status}`);
+    }
+    return r.body;
+  },
+
+  listChats: () => call('/api/chats'),
+  getChat: (id) => call(`/api/chats/${enc(id)}`),
+  saveChat: (chat) => put(`/api/chats/${enc(chat.id)}`, chat),
+  deleteChat: (id) => del(`/api/chats/${enc(id)}`),
+  deleteAllChats: () => del('/api/chats'),
+  searchChats: (q) => call(`/api/search?q=${enc(q)}`),
+  listArtifacts: () => call('/api/artifacts'),
+
+  listProjects: () => call('/api/projects'),
+  getProject: (id) => call(`/api/projects/${enc(id)}`),
+  saveProject: (p) => put(`/api/projects/${enc(p.id)}`, p),
+  deleteProject: (id) => del(`/api/projects/${enc(id)}`),
+
+  getAppInfo: () => call('/api/app'),
+
+  async pickFolder() {
+    const r = await call<{ path: string | null }>('/api/folders/pick', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    return r.path;
+  },
+  async newFolder(name) {
+    const r = await call<{ path: string }>('/api/folders/new', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    return r.path;
+  },
+  listFolders: () => call('/api/folders'),
+  getSetup: () => call<SetupInfo>('/api/setup'),
+  pickSetupFile: (kind, start) =>
+    call('/api/setup/pick', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind, start }) }),
+  finishSetup: (choice) =>
+    call('/api/setup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(choice) }),
+  startDownload: (id) =>
+    call('/api/setup/download', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }),
+  getDownloads: () => call('/api/setup/downloads'),
+  switchModel: (model) =>
+    call('/api/model/switch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
+  revealModel: (model) =>
+    call('/api/model/reveal', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
+  cancelDownload: (id) =>
+    call('/api/setup/download/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }),
+  retryStart: () => call('/api/retry', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  getGpu: () => call<GpuInfo | null>('/api/gpu').catch(() => null),
+  unloadModel: () =>
+    call('/api/model/unload', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  wakeModel: () => call('/api/model/wake', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  openInBrowser: () =>
+    call('/api/open-browser', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  openFile: (folder, path, reveal) =>
+    call('/api/files/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ folder, path, reveal }) }),
+  docsFolder: async () =>
+    (await call<{ path: string }>('/api/files/docs-folder', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).path,
+  undoTurn: (turn) =>
+    call('/api/tools/undo', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ turn }) }),
+  previewUrl: (folder, path = 'index.html') => `/preview/${previewKey(folder)}/${path.split(/[\\/]/).map(encodeURIComponent).join('/')}`,
+  runTool: (folder, name, args, opts) =>
+    call('/api/tools', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ folder, name, args, turn: opts?.turn }),
+      signal: opts?.signal,
+    }),
+
+  getSettings: async () => withDefaults(await call('/api/settings')),
+  saveSettings: (s) => put('/api/settings', s),
+
+  keepAlive(onChange) {
+    // EventSource держит соединение открытым и сам переподключается, если помощник перезапустили.
+    // Таймеры Edge в фоне притормаживает, а открытое соединение — нет.
+    // standalone=1 — мы в окне установленного приложения: помощник запомнит, что установка настоящая
+    const standalone = window.matchMedia('(display-mode: standalone)').matches ? 1 : 0;
+    const es = new EventSource(`/api/alive?standalone=${standalone}`);
+    es.onopen = () => onChange(true);
+    es.onerror = () => onChange(false);
+    return () => es.close();
+  },
+};

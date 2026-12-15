@@ -1,0 +1,14 @@
+{
+  "port": 3210,
+  "modelName": "",
+  "shutdownAfterSeconds": 10,
+  "llama": {
+    "server": "C:\\llama.cpp\\llama-server.exe",
+    "model": "C:\\models\\your-model.gguf",
+    "mmproj": "",
+    "lora": null,
+    "contextSize": 8192,
+    "port": 8080,
+    "args": ["-ngl", "99", "--jinja"]
+  }
+}

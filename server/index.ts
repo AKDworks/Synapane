@@ -1,0 +1,928 @@
+/*
+ * Synapane — помощник, который работает только на этом компьютере (127.0.0.1).
+ *  - запускает модель (llama-server) и выключает её, когда окно закрыто;
+ *  - хранит чаты, проекты и настройки в папке data/;
+ *  - отдаёт интерфейс и пересылает сообщения модели;
+ *  - с флагом --open открывает окно Synapane (Edge в режиме приложения).
+ *
+ * Запуск: node server/index.ts [--open]
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { Llama, gpuNearlyFull, type LlamaConfig } from './llama.ts';
+import { GpuMonitor } from './gpu.ts';
+import { Store, safeId } from './store.ts';
+import { Folders, docsFolder, newFolder, openDocument, openOnTop, pickFile, pickFolder, previewFile, runTool, setUndoDir, undoTurn } from './agent.ts';
+import { stopAllCommands } from './terminal.ts';
+import { findModels, findServer, gpuSummary, modelsIn } from './setup.ts';
+import { cancelDownload, catalog, downloadedModel, downloads, initDownloads, llamaDir, modelsDir, startModelDownload, startServerDownload } from './download.ts';
+import { listChatSummaries, listProjectSummaries, searchChats } from '../src/api/logic.ts';
+import { artifactsFromChats } from '../src/artifacts.ts';
+import type { ModelStatus, SetupChoice, SetupInfo } from '../src/api/types.ts';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+// Папку данных можно переопределить (для проверок и переносной установки)
+const DATA = process.env.SYNAPANE_DATA ? path.resolve(process.env.SYNAPANE_DATA) : path.join(ROOT, 'data');
+initDownloads(DATA);
+const DIST = path.join(ROOT, 'dist');
+const OPEN_WINDOW = process.argv.includes('--open');
+/** Как открыть окно: ярлык может сказать прямо (--browser / --app), иначе — по настройке «Как открывать Synapane». */
+const FORCED_MODE: 'app' | 'browser' | null = process.argv.includes('--browser')
+  ? 'browser'
+  : process.argv.includes('--app')
+    ? 'app'
+    : null;
+
+interface Config {
+  /** Порт Synapane */
+  port: number;
+  /** Название модели в интерфейсе; пусто — возьмём из имени файла */
+  modelName: string;
+  /** Через сколько секунд без окна выключать модель */
+  shutdownAfterSeconds: number;
+  /** Устарело: теперь это настройка «Как открывать Synapane» (Настройки → Общие). */
+  windowMode?: 'app' | 'browser';
+  llama: LlamaConfig;
+}
+
+await fsp.mkdir(path.join(DATA, 'logs'), { recursive: true });
+const serverLog = fs.createWriteStream(path.join(DATA, 'logs', 'server.log'), { flags: 'a' });
+const log = (...a: unknown[]) => {
+  const line = `[${new Date().toLocaleString('ru-RU')}] ${a.join(' ')}`;
+  serverLog.write(line + '\n');
+  console.log(line);
+};
+
+// ---------- Настройки запуска (data/config.json) ----------
+
+async function loadConfig(): Promise<{ cfg: Config; error?: string }> {
+  const file = path.join(DATA, 'config.json');
+  const example = JSON.parse(await fsp.readFile(path.join(ROOT, 'config.example.json'), 'utf8')) as Config;
+  if (!fs.existsSync(file)) {
+    await fsp.writeFile(file, JSON.stringify(example, null, 2));
+    return { cfg: example, error: `Укажите пути к llama-server и модели в файле ${file} и перезапустите Synapane.` };
+  }
+  try {
+    const user = JSON.parse(await fsp.readFile(file, 'utf8'));
+    return { cfg: { ...example, ...user, llama: { ...example.llama, ...user.llama } } };
+  } catch (e) {
+    return { cfg: example, error: `Не получилось прочитать ${file}: ${(e as Error).message}` };
+  }
+}
+
+const loaded = await loadConfig();
+const cfg = loaded.cfg;
+/** Ошибка чтения data/config.json; первоначальная настройка перезаписывает файл и снимает её. */
+let configError = loaded.error;
+const URL_SELF = `http://127.0.0.1:${cfg.port}`;
+
+// ---------- Окно ----------
+
+function findEdge(): string | null {
+  const candidates = [
+    path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
+    path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Microsoft\\Edge\\Application\\msedge.exe'),
+    path.join(process.env.LOCALAPPDATA ?? '', 'Microsoft\\Edge\\Application\\msedge.exe'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
+}
+
+/** Внутренние функции Edge, которые лезут в поле ввода. Названия взяты из самого Edge (msedge.dll). */
+const EDGE_DISABLED_FEATURES = [
+  'msEdgeComposeInlineStartWriting',
+  'msEdgeComposeInlineNewUX',
+  'msEdgeComposeInlineMiniMenu',
+  'msEdgeComposeInlineTooltipAsDialog',
+  'msEdgeComposeInlineConsentUX',
+  'msEdgeComposeInlineRewriteContextMenuEntry',
+  'msEdgeComposeInlineRewriteKeyboardSelectionEntry',
+  'msEdgeComposeInlineRewriteMouseSelectionEntry',
+  'msInlineComposeWebUI',
+  'msEdgeComposeNext',
+  'msEdgeComposeVoiceInput',
+  'msNurturingDotUX',
+  'msCopilotSummarizeNudge',
+];
+
+const EDGE_PROFILE = path.join(DATA, 'edge-profile');
+
+/**
+ * Synapane, «установленный» в Edge как приложение: своё окно, имя и чёткий значок в панели задач.
+ * Edge не говорит прямо, установлено ли приложение, поэтому:
+ *  - номер приложения узнаём по значку — Edge хранит у себя ровно наш icon-192.png;
+ *  - «установлено» считаем, только когда окно приложения само отметилось у помощника (/api/alive?standalone=1).
+ * Если ярлык однажды не смог открыть приложение — снимаем отметку и показываем экран установки.
+ * Всё это хранится в data/edge-app.json.
+ */
+const APP_FILE = path.join(DATA, 'edge-app.json');
+const APPS_DIR = path.join(EDGE_PROFILE, 'Default', 'Web Applications', 'Manifest Resources');
+
+function readAppFile(): { appId?: string; confirmed?: boolean } {
+  try {
+    return JSON.parse(fs.readFileSync(APP_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+/** Номер нашего приложения в профиле Edge (по значку) — есть ли оно вообще у Edge. */
+function candidateAppId(): string | null {
+  try {
+    const ours = fs.readFileSync(path.join(DIST, 'icon-192.png'));
+    const saved = readAppFile().appId;
+    const ids = fs.readdirSync(APPS_DIR);
+    for (const id of saved && ids.includes(saved) ? [saved, ...ids] : ids) {
+      const icon = path.join(APPS_DIR, id, 'Icons', '192.png');
+      if (fs.existsSync(icon) && fs.readFileSync(icon).equals(ours)) return id;
+    }
+  } catch {
+    // профиля Edge ещё нет
+  }
+  return null;
+}
+
+function installedAppId(): string | null {
+  const f = readAppFile();
+  return f.confirmed && f.appId && fs.existsSync(path.join(APPS_DIR, f.appId)) ? f.appId : null;
+}
+
+/** Окно приложения отметилось — значит, установка настоящая. */
+function confirmApp() {
+  const id = candidateAppId();
+  if (!id) return;
+  const f = readAppFile();
+  if (f.confirmed && f.appId === id) return;
+  fs.writeFileSync(APP_FILE, JSON.stringify({ appId: id, confirmed: true, url: URL_SELF + '/' }, null, 2));
+  log('Synapane установлен как приложение:', id);
+}
+
+function forgetApp(reason: string) {
+  fs.rmSync(APP_FILE, { force: true });
+  log('Приложение не открылось (' + reason + ') — покажу экран установки');
+}
+
+/** Synapane в браузере по умолчанию, как чат llama.cpp (?browser=1 — без экрана установки). */
+function openInBrowser() {
+  spawn('cmd', ['/c', 'start', '', `${URL_SELF}/?browser=1`], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+}
+
+/** watch=false — когда помощник уже работал и мы только открываем ещё одно окно (без проверки). */
+function openWindow(watch = true, mode: 'app' | 'browser' = 'app') {
+  if (mode === 'browser') return openInBrowser();
+  const edge = findEdge();
+  if (!edge) {
+    log('Edge не найден — открываю в браузере по умолчанию');
+    spawn('cmd', ['/c', 'start', '', URL_SELF], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    return;
+  }
+  // Отмеченное приложение, а если отметки нет, но у Edge есть наше приложение — пробуем открыть его:
+  // откроется — окно само отметится; не откроется за 20 секунд — покажем экран установки во вкладке.
+  const appId = installedAppId() ?? candidateAppId();
+  if (appId && watch) {
+    // Проверка: если окно приложения так и не отметилось — открываем вкладку с экраном установки
+    const before = aliveCount;
+    setTimeout(() => {
+      if (aliveCount <= before && !everConnected) {
+        forgetApp('нет окна через 20 секунд');
+        openEdge(edge, null);
+      }
+    }, 20_000);
+  }
+  openEdge(edge, appId);
+}
+
+/**
+ * Перед запуском стираем прошлый сеанс браузера в профиле Synapane, иначе Edge вместе с приложением
+ * восстанавливает оставшиеся окна (например, пустую вкладку). Пока Edge с этим профилем работает,
+ * файлы заняты и не удаляются — тогда ничего не трогаем. Обычный Edge пользователя не затрагивается.
+ */
+function forgetBrowserSession() {
+  const dir = path.join(EDGE_PROFILE, 'Default', 'Sessions');
+  let cleared = false;
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!/^(Session|Tabs)_/.test(f)) continue;
+      try {
+        fs.rmSync(path.join(dir, f));
+        cleared = true;
+      } catch {
+        return; // занято — Edge сейчас работает
+      }
+    }
+  } catch {
+    return; // сеансов ещё нет
+  }
+  if (!cleared) return;
+  // Без отметки «закрылся аварийно» Edge не предлагает восстановить вкладки
+  const prefs = path.join(EDGE_PROFILE, 'Default', 'Preferences');
+  try {
+    const p = JSON.parse(fs.readFileSync(prefs, 'utf8'));
+    p.profile = { ...p.profile, exit_type: 'Normal', exited_cleanly: true };
+    fs.writeFileSync(prefs, JSON.stringify(p));
+  } catch {
+    // не критично
+  }
+}
+
+/** Окно Synapane в Edge: установленное приложение или обычная вкладка (там предложит установиться). */
+function openEdge(edge: string, appId: string | null) {
+  if (appId) forgetBrowserSession();
+  // Отдельный профиль: окно Synapane — свой процесс, его закрытие не трогает обычный Edge.
+  spawn(
+    edge,
+    [
+      ...(appId ? [`--app-id=${appId}`] : ['--new-window', URL_SELF]),
+      `--user-data-dir=${EDGE_PROFILE}`,
+      '--profile-directory=Default',
+      '--no-first-run',
+      '--no-default-browser-check',
+      // Убираем встроенный помощник Edge («Попросить Edge помочь написать текст», синяя точка у поля ввода)
+      `--disable-features=${EDGE_DISABLED_FEATURES.join(',')}`,
+      '--window-size=1320,880',
+    ],
+    { detached: true, stdio: 'ignore' },
+  ).unref();
+}
+
+// Уже запущен? Тогда только открываем окно и выходим.
+try {
+  const r = await fetch(URL_SELF + '/api/status', { signal: AbortSignal.timeout(1500) });
+  if (r.ok) {
+    log('Synapane уже работает');
+    if (OPEN_WINDOW) {
+      // Как открывать — спрашиваем у уже работающего помощника (его настройки)
+      let mode = FORCED_MODE;
+      if (!mode) {
+        try {
+          const st = await (await fetch(URL_SELF + '/api/settings')).json();
+          mode = st?.ui?.openIn === 'browser' ? 'browser' : 'app';
+        } catch {
+          mode = 'app';
+        }
+      }
+      openWindow(false, mode);
+    }
+    process.exit(0);
+  }
+} catch {
+  // Не запущен — продолжаем
+}
+
+// ---------- Свежая сборка интерфейса ----------
+
+function newestMtime(p: string): number {
+  if (!fs.existsSync(p)) return 0;
+  const st = fs.statSync(p);
+  if (!st.isDirectory()) return st.mtimeMs;
+  let max = 0;
+  for (const f of fs.readdirSync(p)) max = Math.max(max, newestMtime(path.join(p, f)));
+  return max;
+}
+
+/** Сборка не удалась: понятный текст для окна и подробности (вывод сборки) отдельно. */
+class BuildError extends Error {
+  details: string;
+  constructor(details: string) {
+    super('Не удалось подготовить окно Synapane.');
+    this.details = details;
+  }
+}
+
+/** Убираем из вывода сборки цветовые коды терминала («[31m»). */
+const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '').trim();
+
+function runBuild(): Promise<{ ok: boolean; out: string }> {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js'), 'build'], {
+      cwd: ROOT,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    p.stdout.on('data', (b) => (out += b));
+    p.stderr.on('data', (b) => (out += b));
+    p.on('error', (e) => resolve({ ok: false, out: e.message }));
+    p.on('exit', (code) => resolve({ ok: code === 0, out: plain(out) }));
+  });
+}
+
+/**
+ * Если интерфейс меняли после прошлой сборки — пересобираем (несколько секунд).
+ * Две сборки сразу Vite не разрешает («Found another Vite build process») — тогда ждём, пока другая закончит,
+ * и пробуем снова: обычно та сборка уже всё сделала.
+ */
+async function ensureBuilt() {
+  const needed = () => {
+    const built = newestMtime(path.join(DIST, 'index.html'));
+    const source = Math.max(
+      newestMtime(path.join(ROOT, 'src')),
+      newestMtime(path.join(ROOT, 'index.html')),
+      newestMtime(path.join(ROOT, 'public')),
+    );
+    return !built || built < source;
+  };
+  if (!needed()) return;
+  log('Собираю интерфейс…');
+  for (let attempt = 0; ; attempt++) {
+    const r = await runBuild();
+    if (r.ok) break;
+    const busy = /another Vite build process/i.test(r.out);
+    if (!busy || attempt >= 20) throw new BuildError(r.out.slice(-2000));
+    log('Интерфейс уже собирается в другом процессе — жду');
+    await new Promise((res) => setTimeout(res, 2000));
+    if (!needed()) break;
+  }
+  log('Интерфейс собран');
+}
+
+// ---------- Модель и данные ----------
+
+const store = new Store(DATA);
+await store.load();
+const folders = new Folders(DATA);
+setUndoDir(path.join(DATA, 'undo'));
+
+/** Режим этого запуска: указан ярлыком, иначе — из настроек (старый ключ windowMode в config тоже понимаем). */
+function launchMode(): 'app' | 'browser' {
+  return FORCED_MODE ?? (store.settings.ui.openIn === 'browser' || cfg.windowMode === 'browser' ? 'browser' : 'app');
+}
+
+const llama = new Llama(cfg.llama, cfg.modelName, path.join(DATA, 'logs', 'llama.log'), path.join(DATA, 'state.json'));
+llama.scale = store.settings.model.contextScale;
+const gpu = new GpuMonitor();
+
+/** Модель с увеличенной памятью не запустилась или забила видеокарту почти до конца (дальше — тормоза). */
+function memoryTooBig(): boolean {
+  return llama.status.state === 'error' || (llama.status.state === 'ready' && gpuNearlyFull());
+}
+
+/**
+ * Поменяли «Память модели» — перезапускаем модель. Не запустилась (обычно не хватило видеопамяти) —
+ * возвращаем обычный размер и говорим об этом.
+ */
+async function applyContextScale(scale: number) {
+  log('Память модели: ×' + scale);
+  await llama.restart(scale);
+  if (scale > 1 && memoryTooBig()) {
+    log('Не влезла с памятью ×' + scale + ':', llama.status.state === 'error' ? llama.status.message : 'видеокарта заполнена');
+    await store.saveSettings({ ...store.settings, model: { ...store.settings.model, contextScale: 1 } });
+    await llama.restart(
+      1,
+      `С памятью ×${scale} модель не влезла в видеокарту (компьютер начал бы тормозить) — вернул обычный размер.`,
+    );
+  }
+}
+/** Ошибка, после которой работать нельзя (сборка интерфейса не удалась): её показываем вместо статуса модели. */
+let fatal: ModelStatus | null = null;
+
+/** Запуск модели — только у того процесса, который занял адрес (второй запуск ярлыка её не трогает). */
+function startModel() {
+  // Первоначальная настройка не пройдена — модель не трогаем, окно покажет настройку
+  if (!store.settings.model.setupDone) {
+    llama.status = { state: 'setup' };
+    return;
+  }
+  if (configError) {
+    llama.status = { state: 'error', message: configError };
+    return;
+  }
+  llama
+    .start()
+    .then(async () => {
+      // С увеличенной памятью не запустилась — пробуем обычный размер
+      if (llama.scale > 1 && memoryTooBig()) {
+        const scale = llama.scale;
+        log('Не влезла с памятью ×' + scale + ':', llama.status.state === 'error' ? llama.status.message : 'видеокарта заполнена');
+        await store.saveSettings({ ...store.settings, model: { ...store.settings.model, contextScale: 1 } });
+        await llama.restart(1, `С памятью ×${scale} модель не влезла в видеокарту (компьютер начал бы тормозить) — вернул обычный размер.`);
+      }
+    })
+    .catch((e) => (llama.status = { state: 'error', message: String(e) }));
+}
+
+/** «Глаза» модели (mmproj) в той же папке — тогда модель видит картинки. Берём, только если он там один. */
+function mmprojNear(model: string): string {
+  try {
+    const dir = path.dirname(model);
+    const found = fs.readdirSync(dir).filter((n) => /mmproj.*\.gguf$/i.test(n));
+    return found.length === 1 ? path.join(dir, found[0]) : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Сохранить выбор первоначальной настройки: пути — в data/config.json, остальное — в настройки.
+ * Модель та же — её особые параметры (LoRA, mmproj, args) оставляем; новая — llama.cpp подберёт сам.
+ */
+async function applySetup(c: SetupChoice) {
+  const file = path.join(DATA, 'config.json');
+  let raw: Record<string, unknown> = {};
+  try {
+    raw = JSON.parse(await fsp.readFile(file, 'utf8'));
+  } catch {
+    // файла нет или он испорчен — пишем заново
+  }
+  const sameModel = path.resolve(c.model).toLowerCase() === path.resolve(cfg.llama.model || '.').toLowerCase();
+  const llamaCfg: LlamaConfig = {
+    ...cfg.llama,
+    server: c.server,
+    model: c.model,
+    ...(sameModel ? {} : { mmproj: mmprojNear(c.model), lora: undefined, args: ['--jinja'] }),
+  };
+  const rawLlama = { ...((raw.llama as object) ?? {}), ...llamaCfg, lora: llamaCfg.lora ?? null };
+  raw = { ...raw, llama: rawLlama, ...(sameModel ? {} : { modelName: '' }) };
+  await fsp.writeFile(file, JSON.stringify(raw, null, 2));
+  cfg.llama = llamaCfg;
+  if (!sameModel) cfg.modelName = '';
+  await store.saveSettings({
+    ...store.settings,
+    ui: { ...store.settings.ui, openIn: c.openIn },
+    profile: { ...store.settings.profile, name: c.name.trim().slice(0, 40) },
+    model: { ...store.settings.model, contextScale: c.contextScale, setupDone: true },
+  });
+  configError = undefined;
+  log('Первоначальная настройка сохранена:', c.model);
+  await llama.reconfigure(llamaCfg, cfg.modelName, c.contextScale);
+}
+
+// ---------- HTTP ----------
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function sendJson(res: http.ServerResponse, data: unknown, status = 200) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(data ?? null));
+}
+
+async function readBody(req: http.IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > 64 * 1024 * 1024) throw new Error('Слишком большой запрос');
+    chunks.push(c);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function serveStatic(urlPath: string, res: http.ServerResponse) {
+  // Интерфейс ещё собирается — ждём (несколько секунд), чтобы не отдать старую версию
+  if (building) await building;
+  let file = path.join(DIST, decodeURIComponent(urlPath));
+  if (!file.startsWith(DIST)) return sendJson(res, { error: 'Нет доступа' }, 403);
+  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(DIST, 'index.html');
+  const body = await fsp.readFile(file);
+  const immutable = file.includes(path.join(DIST, 'assets'));
+  res.writeHead(200, {
+    'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
+    'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+  });
+  res.end(body);
+}
+
+/** Сообщения уходят в модель, ответ кусочками идёт обратно в окно. */
+async function proxyCompletions(req: http.IncomingMessage, res: http.ServerResponse) {
+  // Модель выгрузили кнопкой «Освободить» — сначала загружаем её снова
+  if (llama.status.state === 'ready' && llama.status.asleep) await llama.wake();
+  else if (llama.status.state === 'loading') await llama.wake();
+  if (llama.status.state !== 'ready') return sendJson(res, { error: 'Модель ещё не загрузилась' }, 503);
+  const body = await readBody(req);
+  const ac = new AbortController();
+  // Нажали «стоп» или закрыли окно — обрываем запрос, и llama-server перестаёт писать
+  res.on('close', () => ac.abort());
+  let upstream: Response;
+  try {
+    upstream = await fetch(llama.url + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+      signal: ac.signal,
+    });
+  } catch (e) {
+    return sendJson(res, { error: 'Модель не отвечает: ' + (e as Error).message }, 502);
+  }
+  if (!upstream.ok || !upstream.body) {
+    const text = await upstream.text().catch(() => '');
+    let message = text;
+    try {
+      message = JSON.parse(text)?.error?.message ?? text;
+    } catch {
+      // ответ не JSON — отдаём как есть
+    }
+    return sendJson(res, { error: message || `Ошибка модели ${upstream.status}` }, upstream.status || 502);
+  }
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+  activeStreams++;
+  try {
+    for await (const chunk of upstream.body) res.write(chunk);
+  } catch {
+    // оборвали — это нормально
+  } finally {
+    activeStreams--;
+  }
+  res.end();
+}
+
+// ---------- Связь с окном ----------
+// Окно держит открытым соединение /api/alive. Закрыли окно — соединение рвётся.
+// (Раньше был «пульс» по таймеру, но Edge в фоне притормаживает таймеры, и модель выключалась зря.)
+let aliveCount = 0;
+let everConnected = false;
+let lastDisconnect = 0;
+let activeStreams = 0;
+
+function keepAlive(res: http.ServerResponse, standalone: boolean) {
+  if (standalone) confirmApp();
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+  res.write(': ok\n\n');
+  aliveCount++;
+  everConnected = true;
+  const ping = setInterval(() => res.write(': ping\n\n'), 15_000);
+  // Именно res: у запроса «close» срабатывает сразу после чтения, а у ответа — только при обрыве связи
+  res.on('close', () => {
+    clearInterval(ping);
+    aliveCount--;
+    lastDisconnect = Date.now();
+  });
+}
+
+/**
+ * Запрос пришёл из окна Synapane (или из режима разработки на этом же компьютере)?
+ * Чужая страница в браузере тоже может отправить запрос на 127.0.0.1 — у неё будет чужой Origin.
+ * Плюс требуем JSON: такой запрос с чужого сайта браузер без спроса не отправит.
+ */
+function sameOrigin(req: http.IncomingMessage): boolean {
+  if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return false;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  // Точный адрес окна Synapane — вместе с портом. Сайт, который агент запустил на localhost:5173,
+  // тоже «localhost», но отдавать команды Synapane не должен.
+  return origin === `http://127.0.0.1:${cfg.port}` || origin === `http://localhost:${cfg.port}`;
+}
+
+async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
+  const url = new URL(req.url ?? '/', URL_SELF);
+  const p = url.pathname;
+  const m = req.method ?? 'GET';
+  const idOf = (prefix: string) => {
+    const id = decodeURIComponent(p.slice(prefix.length));
+    return safeId(id) ? id : null;
+  };
+
+  // Просмотр сайта из рабочей папки. Окно просмотра открывается без доступа к Synapane (sandbox без same-origin),
+  // поэтому разрешаем ему читать файлы (модули JS просят CORS).
+  if (p.startsWith('/preview/')) {
+    const [, , key, ...rest] = p.split('/');
+    const file = await previewFile(folders, key, decodeURIComponent(rest.join('/')));
+    if (!file) return sendJson(res, { error: 'Файла нет' }, 404);
+    const body = await fsp.readFile(file);
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream',
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*',
+    });
+    return res.end(body);
+  }
+  if (!p.startsWith('/api/')) return serveStatic(p, res);
+
+  if (p === '/api/status') {
+    if (fatal) return sendJson(res, fatal);
+    const s = llama.status;
+    if (s.state === 'ready' && s.notice) llama.clearNotice();
+    return sendJson(res, s);
+  }
+  // ---------- Первоначальная настройка ----------
+  if (p === '/api/setup' && m === 'GET') {
+    const model = cfg.llama.model && fs.existsSync(cfg.llama.model) ? cfg.llama.model : null;
+    const server = findServer(cfg.llama.server, [llamaDir()]);
+    const info: SetupInfo = {
+      openIn: launchMode(),
+      server,
+      model,
+      models: findModels(model, server, modelsDir()),
+      gpu: gpuSummary(),
+      ramMb: Math.round(os.totalmem() / 1048576),
+      baseContextSize: cfg.llama.contextSize,
+      contextScale: store.settings.model.contextScale,
+      name: store.settings.profile.name,
+      catalog: catalog().map((c) => ({ ...c, path: downloadedModel(c.id) ?? undefined })),
+      downloads: downloads(),
+    };
+    return sendJson(res, info);
+  }
+  if (p === '/api/setup/pick' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { kind, start } = JSON.parse(await readBody(req)) as { kind: 'server' | 'model'; start?: string };
+    const picked = await pickFile(typeof start === 'string' ? start : undefined, kind === 'server' ? 'server' : 'model');
+    if (!picked) return sendJson(res, null);
+    return sendJson(res, { path: picked, models: kind === 'model' ? modelsIn(path.dirname(picked)) : [] });
+  }
+  if (p === '/api/setup/downloads' && m === 'GET') return sendJson(res, downloads());
+  // Страница «Модели»: включить другую модель — остальные настройки как были
+  // Показать файл модели в Проводнике (например, чтобы удалить ненужную)
+  if (p === '/api/model/reveal' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { model } = JSON.parse(await readBody(req)) as { model: string };
+    if (!model || !/\.gguf$/i.test(model) || !fs.existsSync(model)) return sendJson(res, { error: 'Не нашёл файл модели.' }, 400);
+    openOnTop(path.resolve(model), true);
+    return sendJson(res, { ok: true });
+  }
+  if (p === '/api/model/switch' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { model } = JSON.parse(await readBody(req)) as { model: string };
+    if (!model || !fs.existsSync(model) || !/\.gguf$/i.test(model)) return sendJson(res, { error: 'Не нашёл файл модели.' }, 400);
+    if (!cfg.llama.server || !fs.existsSync(cfg.llama.server)) return sendJson(res, { error: 'Не нашёл llama-server — пройдите настройку заново.' }, 400);
+    await applySetup({
+      openIn: store.settings.ui.openIn,
+      server: cfg.llama.server,
+      model,
+      contextScale: store.settings.model.contextScale,
+      name: store.settings.profile.name,
+    });
+    return sendJson(res, { ok: true });
+  }
+  if (p === '/api/setup/download' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { id } = JSON.parse(await readBody(req)) as { id: string };
+    try {
+      if (id === 'server') await startServerDownload();
+      else await startModelDownload(String(id));
+    } catch (e) {
+      return sendJson(res, { error: `Не удалось скачать: ${(e as Error).message}` }, 400);
+    }
+    return sendJson(res, { ok: true });
+  }
+  if (p === '/api/setup/download/cancel' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    cancelDownload(String((JSON.parse(await readBody(req)) as { id: string }).id));
+    return sendJson(res, { ok: true });
+  }
+  if (p === '/api/setup' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const c = JSON.parse(await readBody(req)) as SetupChoice;
+    if (!c.server || !fs.existsSync(c.server) || !/\.exe$/i.test(c.server))
+      return sendJson(res, { error: 'Не нашёл llama-server по этому пути. Укажите файл заново.' }, 400);
+    if (!c.model || !fs.existsSync(c.model) || !/\.gguf$/i.test(c.model))
+      return sendJson(res, { error: 'Не нашёл файл модели. Укажите его заново.' }, 400);
+    await applySetup(c);
+    return sendJson(res, { ok: true });
+  }
+  // «Попробовать снова» на экране ошибки: заново собрать интерфейс и/или запустить модель
+  if (p === '/api/retry' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    log('Пробую запуститься снова');
+    if (fatal) {
+      fatal = null;
+      building = ensureBuilt().catch((e) => {
+        log((e as Error).message, (e as BuildError).details ?? '');
+        fatal = { state: 'error', title: 'Synapane не запустился', message: (e as Error).message, details: (e as BuildError).details };
+      });
+    }
+    if (llama.status.state === 'error') {
+      llama.status = { state: 'loading', progress: 0, message: 'Запускаю модель…' };
+      startModel();
+    }
+    return sendJson(res, { ok: true });
+  }
+  // Видеокарта: память, нагрузка, нагрев
+  if (p === '/api/gpu') return sendJson(res, gpu.info(llama.modelMb));
+  // «Освободить видеокарту» и обратная загрузка
+  if (p === '/api/model/unload' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const why = await llama.unload();
+    if (why) return sendJson(res, { error: why }, 409);
+    log('Модель выгружена кнопкой «Освободить»');
+    return sendJson(res, { ok: true });
+  }
+  if (p === '/api/model/wake' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    llama.wake().catch((e) => log('Загрузка модели:', (e as Error).message));
+    return sendJson(res, { ok: true });
+  }
+  // «Работать в обычном браузере» с экрана установки: открываем вкладку и дальше запускаемся так же
+  if (p === '/api/open-browser' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    await store.saveSettings({ ...store.settings, ui: { ...store.settings.ui, openIn: 'browser' } });
+    log('Открываю в браузере по умолчанию');
+    openInBrowser();
+    return sendJson(res, { ok: true });
+  }
+  if (p === '/api/alive') return keepAlive(res, url.searchParams.get('standalone') === '1');
+  // Установлен ли Synapane как приложение (окно установки спрашивает, пока не увидит «да»)
+  if (p === '/api/app') return sendJson(res, { installed: !!installedAppId(), windowMode: launchMode() });
+  // Модель работает только по просьбе окна Synapane — чужой сайт в браузере не может гонять её вхолостую
+  if (p === '/api/chat/completions' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    return proxyCompletions(req, res);
+  }
+
+  // Чаты
+  if (p === '/api/chats' && m === 'GET') return sendJson(res, listChatSummaries(store.chats.values()));
+  if (p === '/api/chats' && m === 'DELETE') {
+    await store.deleteAllChats();
+    return sendJson(res, { ok: true });
+  }
+  if (p === '/api/search') return sendJson(res, searchChats(store.chats.values(), url.searchParams.get('q') ?? ''));
+  if (p === '/api/artifacts') return sendJson(res, artifactsFromChats(store.chats.values()));
+  if (p.startsWith('/api/chats/')) {
+    const id = idOf('/api/chats/');
+    if (!id) return sendJson(res, { error: 'Неверный id' }, 400);
+    if (m === 'GET') return sendJson(res, store.chats.get(id) ?? null);
+    if (m === 'PUT') {
+      await store.saveChat({ ...JSON.parse(await readBody(req)), id });
+      return sendJson(res, { ok: true });
+    }
+    if (m === 'DELETE') {
+      await store.deleteChat(id);
+      return sendJson(res, { ok: true });
+    }
+  }
+
+  // Проекты
+  if (p === '/api/projects' && m === 'GET')
+    return sendJson(res, listProjectSummaries(store.projects.values(), store.chats.values()));
+  if (p.startsWith('/api/projects/')) {
+    const id = idOf('/api/projects/');
+    if (!id) return sendJson(res, { error: 'Неверный id' }, 400);
+    if (m === 'GET') return sendJson(res, store.projects.get(id) ?? null);
+    if (m === 'PUT') {
+      await store.saveProject({ ...JSON.parse(await readBody(req)), id });
+      return sendJson(res, { ok: true });
+    }
+    if (m === 'DELETE') {
+      await store.deleteProject(id);
+      return sendJson(res, { ok: true });
+    }
+  }
+
+  // Рабочая папка: выбор в окне Windows и инструменты модели
+  if (p === '/api/folders' && m === 'GET') return sendJson(res, folders.list());
+  // «Открыть» документ (Word, PowerPoint…) или «Показать в папке»
+  if (p === '/api/files/open' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { folder, path: rel, reveal } = JSON.parse(await readBody(req));
+    try {
+      await openDocument(folders, String(folder ?? ''), String(rel ?? ''), reveal === true);
+      return sendJson(res, { ok: true });
+    } catch (e) {
+      return sendJson(res, { error: (e as Error).message }, 400);
+    }
+  }
+  // Папка для документов из обычного чата (без проекта): Документы\Synapane
+  if (p === '/api/files/docs-folder' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    return sendJson(res, { path: docsFolder(folders) });
+  }
+  // Откат изменений одного ответа модели
+  if (p === '/api/tools/undo' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { turn } = JSON.parse(await readBody(req));
+    const r = await undoTurn(String(turn ?? ''));
+    log('Откат:', r.restored.length, 'вернул,', r.failed.length, 'не вышло');
+    return sendJson(res, r);
+  }
+  if ((p === '/api/folders/pick' || p === '/api/folders/new' || p === '/api/tools') && m === 'POST') {
+    // Пишем на диск — только по просьбе нашего же окна, не чужой страницы из браузера
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    if (p === '/api/folders/pick') {
+      const picked = await pickFolder(folders.list()[0]);
+      if (!picked) return sendJson(res, { path: null });
+      try {
+        folders.add(picked);
+      } catch (e) {
+        return sendJson(res, { error: (e as Error).message }, 400);
+      }
+      log('Рабочая папка:', picked);
+      return sendJson(res, { path: picked });
+    }
+    if (p === '/api/folders/new') {
+      const dir = newFolder(folders, JSON.parse(await readBody(req))?.name);
+      log('Новая рабочая папка:', dir);
+      return sendJson(res, { path: dir });
+    }
+    const { folder, name, args, turn } = JSON.parse(await readBody(req));
+    // «Стоп» в окне обрывает запрос — обрываем и команду
+    const ac = new AbortController();
+    res.on('close', () => !res.writableEnded && ac.abort());
+    if (name === 'run_command') log('Команда:', folder, String(args?.command ?? '').slice(0, 300));
+    const result = await runTool(folders, folder, name, args, { turn: typeof turn === 'string' ? turn : undefined, signal: ac.signal });
+    if (name !== 'list_files' && name !== 'read_file' && name !== 'read_output')
+      log(`Инструмент ${name}:`, String(args?.path ?? args?.from ?? ''), result.ok ? 'ок' : result.output.slice(-300));
+    return sendJson(res, result);
+  }
+
+  // Настройки
+  if (p === '/api/settings' && m === 'GET') return sendJson(res, store.settings);
+  if (p === '/api/settings' && m === 'PUT') {
+    const before = store.settings.model.contextScale;
+    await store.saveSettings(JSON.parse(await readBody(req)));
+    const after = store.settings.model.contextScale;
+    // Перезапуск идёт в фоне: окно следит за ним через /api/status
+    if (after !== before) applyContextScale(after).catch((e) => log('Перезапуск модели:', (e as Error).message));
+    return sendJson(res, { ok: true });
+  }
+
+  sendJson(res, { error: 'Не найдено' }, 404);
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    log('Ошибка:', req.method, req.url, (e as Error).stack ?? e);
+    if (!res.headersSent) sendJson(res, { error: (e as Error).message }, 500);
+    else res.end();
+  });
+});
+
+// ---------- Выключение ----------
+
+let shuttingDown = false;
+function shutdown(reason: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('Выключаюсь:', reason);
+  llama.stop();
+  gpu.stop();
+  stopAllCommands();
+  server.close();
+  setTimeout(() => process.exit(0), 300);
+}
+process.on('SIGINT', () => shutdown('Ctrl+C'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('exit', () => {
+  llama.stop();
+  stopAllCommands();
+});
+
+// Все окна закрыты дольше нескольких секунд (перезагрузка страницы успевает переподключиться) — выключаемся.
+// Пока модель отвечает, не выключаемся.
+const startedAt = Date.now();
+setInterval(() => {
+  const idle = everConnected && aliveCount === 0 && activeStreams === 0;
+  if (idle && Date.now() - lastDisconnect > cfg.shutdownAfterSeconds * 1000) shutdown('окно закрыто');
+  // Окно так и не открылось за 3 минуты — не держим модель в видеокарте зря
+  if (OPEN_WINDOW && !everConnected && Date.now() - startedAt > 180_000) shutdown('окно не открылось');
+}, 2000);
+
+// ---------- Старт ----------
+
+// Сначала занимаем адрес, потом собираем интерфейс: второй запуск ярлыка во время сборки увидит,
+// что Synapane уже работает, и просто откроет окно (раньше он начинал вторую сборку и падал).
+let building: Promise<void> | null = null;
+
+server.on('error', async (e: NodeJS.ErrnoException) => {
+  if (e.code !== 'EADDRINUSE') {
+    log('Не удалось запустить помощника:', e.message);
+    process.exit(1);
+  }
+  // Другой запуск успел раньше — пользуемся им
+  log('Synapane уже запускается в другом процессе — открываю его окно');
+  for (let i = 0; i < 60; i++) {
+    try {
+      const r = await fetch(URL_SELF + '/api/status', { signal: AbortSignal.timeout(1500) });
+      if (r.ok) break;
+    } catch {
+      // ещё не готов
+    }
+    await new Promise((res) => setTimeout(res, 1000));
+  }
+  if (OPEN_WINDOW) openWindow(false, launchMode());
+  process.exit(0);
+});
+
+server.listen(cfg.port, '127.0.0.1', async () => {
+  log(`Synapane работает: ${URL_SELF}`);
+  startModel();
+  building = ensureBuilt().catch((e) => {
+    log((e as Error).message, (e as BuildError).details ?? '');
+    fatal = {
+      state: 'error',
+      title: 'Synapane не запустился',
+      message: (e as Error).message,
+      details: (e as BuildError).details,
+    };
+  });
+  await building;
+  if (OPEN_WINDOW) openWindow(true, launchMode());
+});

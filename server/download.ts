@@ -1,0 +1,236 @@
+/*
+ * Скачивание в мастере настройки: llama.cpp (официальная сборка с GitHub) и проверенные модели (Hugging Face).
+ * Всё ложится в data/: llama.cpp — в data/llama.cpp, модели — каждая в свою папку data/models/<id>.
+ * Качаем в файл .part и продолжаем с того же места, если загрузку остановили или оборвалась сеть.
+ */
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { CatalogModel, DownloadState } from '../src/api/types.ts';
+
+/**
+ * Проверенные модели (сборки unsloth на Hugging Face), по семействам и размеру. В files первым идёт сам файл модели,
+ * mmproj — «глаза» для картинок. base — имя для ссылки «другие версии» (в том числе переделанные, вроде Heretic).
+ */
+const CATALOG: (CatalogModel & { repo: string; base: string; files: { path: string; mb: number }[] })[] = [
+  m('qwen3.5-4b', 'Qwen3.5 4B', 'qwen', 'Компактная модель для простых задач', 'unsloth/Qwen3.5-4B-GGUF', 'Qwen3.5-4B', [['Qwen3.5-4B-Q4_K_M.gguf', 2614], ['mmproj-F16.gguf', 641]]),
+  m('qwen3.5-9b', 'Qwen3.5 9B', 'qwen', 'Сбалансированная модель на каждый день', 'unsloth/Qwen3.5-9B-GGUF', 'Qwen3.5-9B', [['Qwen3.5-9B-Q4_K_M.gguf', 5417], ['mmproj-F16.gguf', 876]]),
+  m('qwen3.8-27b', 'Qwen3.8 27B', 'qwen', 'Глубокие рассуждения, умеренная скорость', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen3.8-27B', [['Qwen3.8-27B-UD-Q4_K_M.gguf', 15797], ['mmproj-F16.gguf', 885]]),
+  m('qwen4-35b-a3b', 'Qwen4 35B A3B', 'qwen', 'Флагман линейки Qwen', 'unsloth/Qwen4-35B-A3B-GGUF', 'Qwen4-35B-A3B', [
+    ['UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf', 22568],
+    ['UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf', 10987],
+    ['mmproj-F16.gguf', 858],
+  ]),
+  m('gemma-4-e4b', 'Gemma 4 E4B', 'gemma', 'Компактная и отзывчивая', 'unsloth/gemma-4-E4B-it-GGUF', 'gemma-4-E4B', [['gemma-4-E4B-it-Q4_K_M.gguf', 4747], ['mmproj-F16.gguf', 944]]),
+  m('gemma-4-12b', 'Gemma 4 12B', 'gemma', 'Высокое качество при умеренных требованиях', 'unsloth/gemma-4-12b-it-GGUF', 'gemma-4-12b', [['gemma-4-12b-it-Q4_K_M.gguf', 6792], ['mmproj-F16.gguf', 167]]),
+  m('gemma-4-26b-a4b', 'Gemma 4 26B A4B', 'gemma', 'Высокое качество на высокой скорости', 'unsloth/gemma-4-26B-A4B-it-GGUF', 'gemma-4-26B-A4B', [['gemma-4-26B-A4B-it-UD-Q4_K_M.gguf', 16162], ['mmproj-F16.gguf', 1138]]),
+  m('nemotron-3.5-bolt-e4b', 'Nemotron 3.5 Bolt E4B', 'nvidia', 'Компактная модель от NVIDIA', 'unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF', 'Nemotron-3.5-Bolt', [['NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf', 4826], ['mmproj-F16.gguf', 944]]),
+  m('lfm2.5-24b-a2b', 'LFM2.5 24B A2B', 'liquid', 'Максимальная скорость, работает только с текстом', 'unsloth/LFM2.5-24B-A2B-GGUF', 'LFM2.5-24B-A2B', [['LFM2.5-24B-A2B-UD-Q4_K_XL.gguf', 14188]]),
+  m('glm-4.7-flash', 'GLM-4.7-Flash 30B A3B', 'zhipu', 'Сильна в коде и работе с инструментами, только текст', 'unsloth/GLM-4.7-Flash-GGUF', 'GLM-4.7-Flash', [['GLM-4.7-Flash-UD-Q4_K_XL.gguf', 16709]]),
+];
+
+function m(id: string, name: string, family: string, desc: string, repo: string, base: string, files: [string, number][]) {
+  return {
+    id,
+    name,
+    family,
+    desc,
+    repo,
+    base,
+    files: files.map(([path, mb]) => ({ path, mb })),
+    sizeMb: files.filter(([p]) => !/mmproj/i.test(p)).reduce((s, [, mb]) => s + mb, 0),
+    link: `https://huggingface.co/models?library=gguf&sort=downloads&search=${encodeURIComponent(base)}`,
+  };
+}
+
+export const catalog = (): CatalogModel[] => CATALOG.map(({ id, name, family, desc, sizeMb, link }) => ({ id, name, family, desc, sizeMb, link }));
+
+const jobs = new Map<string, DownloadState & { abort?: AbortController }>();
+export const downloads = (): DownloadState[] => [...jobs.values()].map(({ abort: _a, ...s }) => s);
+
+let dataDir = '';
+export const llamaDir = () => path.join(dataDir, 'llama.cpp');
+export const modelsDir = () => path.join(dataDir, 'models');
+export function initDownloads(data: string) {
+  dataDir = data;
+}
+
+const MB = 1048576;
+
+/** Скачать url в file. Есть file.part — докачиваем с того места. onBytes — сколько байт пришло с прошлого раза. */
+async function fetchTo(url: string, file: string, signal: AbortSignal, onBytes: (n: number) => void) {
+  if (fs.existsSync(file)) return;
+  const part = file + '.part';
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  let have = fs.existsSync(part) ? fs.statSync(part).size : 0;
+  const res = await fetch(url, { headers: { 'user-agent': 'Synapane', ...(have ? { range: `bytes=${have}-` } : {}) }, signal });
+  if (res.status === 416) {
+    // Файл уже скачан целиком
+    await fsp.rename(part, file);
+    return;
+  }
+  if (!res.ok || !res.body) throw new Error(`сервер ответил ${res.status}`);
+  if (res.status === 200 && have) {
+    // Сервер не умеет продолжать — качаем заново
+    onBytes(-have);
+    have = 0;
+  }
+  const count = new Transform({
+    transform(chunk: Buffer, _enc, done) {
+      onBytes(chunk.length);
+      done(null, chunk);
+    },
+  });
+  await pipeline(Readable.fromWeb(res.body as import('node:stream/web').ReadableStream), count, fs.createWriteStream(part, { flags: have ? 'a' : 'w' }), {
+    signal,
+  });
+  await fsp.rename(part, file);
+}
+
+/** Сколько уже лежит на диске (готовые файлы и куски .part) — чтобы полоска продолжалась, а не начиналась с нуля. */
+function already(file: string): number {
+  if (fs.existsSync(file)) return fs.statSync(file).size;
+  if (fs.existsSync(file + '.part')) return fs.statSync(file + '.part').size;
+  return 0;
+}
+
+/** Хватит ли места на диске (с запасом 1 ГБ). */
+async function checkSpace(dir: string, needMb: number) {
+  await fsp.mkdir(dir, { recursive: true });
+  const st = await fsp.statfs(dir);
+  const freeMb = (st.bavail * st.bsize) / MB;
+  if (freeMb < needMb + 1024)
+    throw new Error(`не хватает места на диске: нужно ${(needMb / 1024).toFixed(1)} ГБ, свободно ${(freeMb / 1024).toFixed(1)} ГБ`);
+}
+
+/** Запустить загрузку в фоне; ход виден через downloads(). Уже идёт — ничего не делаем. */
+function run(id: string, totalMb: number, work: (job: DownloadState, signal: AbortSignal) => Promise<string>) {
+  const cur = jobs.get(id);
+  if (cur?.state === 'running') return;
+  const abort = new AbortController();
+  const job: DownloadState & { abort?: AbortController } = { id, state: 'running', doneMb: 0, totalMb, abort };
+  jobs.set(id, job);
+  work(job, abort.signal).then(
+    (p) => Object.assign(job, { state: 'done', path: p, doneMb: job.totalMb, abort: undefined }),
+    (e) =>
+      Object.assign(job, {
+        state: abort.signal.aborted ? 'stopped' : 'error',
+        error: abort.signal.aborted ? undefined : `Не удалось скачать: ${(e as Error).message}`,
+        abort: undefined,
+      }),
+  );
+}
+
+export function cancelDownload(id: string) {
+  jobs.get(id)?.abort?.abort();
+}
+
+// ---------- llama.cpp ----------
+
+/** Какую сборку брать: CUDA 13 или 12 для NVIDIA (по версии драйвера), иначе Vulkan — работает на AMD и Intel. */
+function buildKind(): 'cuda-13' | 'cuda-12' | 'vulkan' {
+  try {
+    const out = execFileSync('nvidia-smi', { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    const m = out.match(/CUDA(?: UMD)? Version:\s*(\d+)\.(\d+)/);
+    if (m) {
+      const major = Number(m[1]);
+      const minor = Number(m[2]);
+      if (major >= 13) return 'cuda-13';
+      if (major === 12 && minor >= 4) return 'cuda-12';
+    }
+  } catch {
+    // не NVIDIA или nvidia-smi нет
+  }
+  return 'vulkan';
+}
+
+/** Ищем llama-server.exe в распакованной папке (сборка может лежать во вложенной папке). */
+function findExe(dir: string): string | null {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isFile() && e.name.toLowerCase() === 'llama-server.exe') return p;
+    if (e.isDirectory()) {
+      const inner = findExe(p);
+      if (inner) return inner;
+    }
+  }
+  return null;
+}
+
+/** Распаковать zip встроенным в Windows tar. */
+function unzip(zip: string, to: string): Promise<void> {
+  return new Promise((resolve, reject) =>
+    // Полный путь: в PATH может стоять tar из Git, он не понимает пути вида D:\...
+    execFile(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', zip, '-C', to], { windowsHide: true }, (e, _o, err) => (e ? reject(new Error(err.trim() || e.message)) : resolve())),
+  );
+}
+
+export async function startServerDownload() {
+  const kind = buildKind();
+  type Asset = { name: string; size: number; browser_download_url: string };
+  const res = await fetch('https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10', {
+    headers: { 'user-agent': 'Synapane', accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) throw new Error(`GitHub ответил ${res.status}`);
+  const releases = (await res.json()) as { assets: Asset[] }[];
+  const want =
+    kind === 'vulkan'
+      ? [/^llama-b\d+-bin-win-vulkan-x64\.zip$/]
+      : kind === 'cuda-13'
+        ? [/^llama-b\d+-bin-win-cuda-13[\d.]*-x64\.zip$/, /^cudart-llama-bin-win-cuda-13[\d.]*-x64\.zip$/]
+        : [/^llama-b\d+-bin-win-cuda-12[\d.]*-x64\.zip$/, /^cudart-llama-bin-win-cuda-12[\d.]*-x64\.zip$/];
+  let assets: Asset[] | null = null;
+  for (const r of releases) {
+    const found = want.map((re) => r.assets.find((a) => re.test(a.name)));
+    if (found.every(Boolean)) {
+      assets = found as Asset[];
+      break;
+    }
+  }
+  if (!assets) throw new Error('не нашёл сборку llama.cpp для Windows');
+  const totalMb = assets.reduce((s, a) => s + a.size, 0) / MB;
+  await checkSpace(dataDir, totalMb * 2.5);
+  const tmp = path.join(dataDir, 'downloads');
+  run('server', totalMb, async (job, signal) => {
+    const files = assets.map((a) => ({ a, file: path.join(tmp, a.name) }));
+    job.doneMb = files.reduce((s, f) => s + already(f.file), 0) / MB;
+    for (const { a, file } of files) await fetchTo(a.browser_download_url, file, signal, (n) => (job.doneMb += n / MB));
+    // Распаковываем в чистую папку: старые файлы другой сборки не смешиваются с новыми
+    const dir = llamaDir();
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.mkdir(dir, { recursive: true });
+    for (const { file } of files) await unzip(file, dir);
+    const exe = findExe(dir);
+    if (!exe) throw new Error('в архиве нет llama-server.exe');
+    for (const { file } of files) await fsp.rm(file, { force: true });
+    return exe;
+  });
+}
+
+// ---------- Модели ----------
+
+export async function startModelDownload(id: string) {
+  const m = CATALOG.find((x) => x.id === id);
+  if (!m) throw new Error('нет такой модели');
+  const dir = path.join(modelsDir(), m.id);
+  const totalMb = m.files.reduce((s, f) => s + f.mb, 0);
+  const files = m.files.map((f) => ({ url: `https://huggingface.co/${m.repo}/resolve/main/${f.path}`, file: path.join(dir, path.basename(f.path)) }));
+  const haveMb = files.reduce((s, f) => s + already(f.file), 0) / MB;
+  await checkSpace(dir, totalMb - haveMb);
+  run(id, totalMb, async (job, signal) => {
+    job.doneMb = haveMb;
+    for (const f of files) await fetchTo(f.url, f.file, signal, (n) => (job.doneMb += n / MB));
+    return files[0].file;
+  });
+}
+
+/** Модель скачана раньше — путь к её файлу (для мастера: показать как «уже есть»). */
+export function downloadedModel(id: string): string | null {
+  const m = CATALOG.find((x) => x.id === id);
+  if (!m) return null;
+  const f = path.join(modelsDir(), m.id, path.basename(m.files[0].path));
+  return m.files.every((x) => fs.existsSync(path.join(modelsDir(), m.id, path.basename(x.path)))) ? f : null;
+}

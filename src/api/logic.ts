@@ -1,0 +1,47 @@
+/*
+ * Общая логика хранилища: ей пользуются и заглушка (mock.ts), и настоящий сервер (server/).
+ * Здесь только импорты типов — так файл можно запускать прямо в Node.
+ */
+import type { ChatSummary, Project, ProjectSummary, SearchResult, StoredChat } from './types.ts';
+
+export function chatSummary({ id, title, updatedAt, projectId, folder }: StoredChat): ChatSummary {
+  return { id, title, updatedAt, projectId, ...(folder ? { folder } : {}) };
+}
+
+export function listChatSummaries(chats: Iterable<StoredChat>): ChatSummary[] {
+  return [...chats].map(chatSummary).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** Поиск по названиям и тексту сообщений; с кусочком текста вокруг совпадения. */
+export function searchChats(chats: Iterable<StoredChat>, query: string): SearchResult[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return listChatSummaries(chats);
+  const out: SearchResult[] = [];
+  for (const c of chats) {
+    if (c.title.toLowerCase().includes(q)) {
+      out.push(chatSummary(c));
+      continue;
+    }
+    for (const m of c.messages) {
+      const i = m.content.toLowerCase().indexOf(q);
+      if (i === -1) continue;
+      const start = Math.max(0, i - 40);
+      const snippet = (start > 0 ? '…' : '') + m.content.slice(start, i + q.length + 60).replace(/\s+/g, ' ').trim() + '…';
+      out.push({ ...chatSummary(c), snippet });
+      break;
+    }
+  }
+  return out.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function listProjectSummaries(projects: Iterable<Project>, chats: Iterable<StoredChat>): ProjectSummary[] {
+  const all = [...chats];
+  return [...projects]
+    .map(({ id, name, description, folder, updatedAt }) => {
+      const own = all.filter((c) => c.projectId === id);
+      // Проект «обновлён», когда в нём кто-то писал
+      const last = Math.max(updatedAt, ...own.map((c) => c.updatedAt));
+      return { id, name, description, ...(folder ? { folder } : {}), chatCount: own.length, updatedAt: last };
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
