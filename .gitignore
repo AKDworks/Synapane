@@ -2,5 +2,6 @@ node_modules
 dist
 # Личные данные: чаты, настройки, пути к модели, журналы
 data
+data-*/
 .ui-backup/
 .claude/
