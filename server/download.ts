@@ -9,7 +9,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { CatalogModel, DownloadState } from '../src/api/types.ts';
+import type { CatalogModel, DownloadState, VoiceModel } from '../src/api/types.ts';
 
 /**
  * Проверенные модели (сборки unsloth на Hugging Face), по семействам и размеру. В files первым идёт сам файл модели,
@@ -224,6 +224,102 @@ export async function startModelDownload(id: string) {
     job.doneMb = haveMb;
     for (const f of files) await fetchTo(f.url, f.file, signal, (n) => (job.doneMb += n / MB));
     return files[0].file;
+  });
+}
+
+// ---------- Голос: модели распознавания речи (sherpa-onnx) ----------
+
+/**
+ * Модели для голосового ввода: работают на процессоре через sherpa-onnx, видеопамять не занимают.
+ * Архивы — из релизов sherpa-onnx на GitHub; каждая модель распаковывается в data/voice/<id>.
+ */
+export type VoiceKind = 'transducer' | 'nemo' | 'streaming' | 'moonshine';
+const VOICE: (VoiceModel & { archive: string; kind: VoiceKind })[] = [
+  {
+    id: 'gigaam-v4',
+    name: 'GigaAM v4',
+    author: 'Сбер',
+    family: 'salute',
+    link: 'https://huggingface.co/ai-sage/GigaAM-v4',
+    desc: 'Лучшая точность для русского, сама ставит знаки препинания',
+    langs: 'Русский, английский',
+    sizeMb: 159,
+    archive: 'sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28',
+    kind: 'nemo',
+  },
+  {
+    id: 'zipformer-ru',
+    name: 'Zipformer RU',
+    author: 'k2',
+    family: 'k2',
+    link: 'https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-ru-2025-04-20',
+    desc: 'Лёгкая модель для слабых компьютеров',
+    langs: 'Русский',
+    sizeMb: 57,
+    archive: 'sherpa-onnx-zipformer-ru-int8-2025-04-20',
+    kind: 'transducer',
+  },
+  {
+    id: 'vosk-small-ru',
+    name: 'Vosk Small RU',
+    author: 'Alpha Cephei',
+    family: 'vosk',
+    link: 'https://huggingface.co/alphacep/vosk-model-small-ru',
+    desc: 'Самая лёгкая, подойдёт любому компьютеру',
+    langs: 'Русский',
+    sizeMb: 23,
+    archive: 'sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16',
+    kind: 'streaming',
+  },
+  {
+    id: 'moonshine-base-en',
+    name: 'Moonshine Base',
+    author: 'Moonshine AI',
+    family: 'moonshine',
+    link: 'https://huggingface.co/moonshine-ai/moonshine-base',
+    desc: 'Быстрая и точная для английского',
+    langs: 'Английский',
+    sizeMb: 106,
+    archive: 'sherpa-onnx-moonshine-base-en-quantized-2026-02-27',
+    kind: 'moonshine',
+  },
+];
+
+export const voiceDir = () => path.join(dataDir, 'voice');
+/** Папка распакованной модели (внутри архива всё лежит в папке с его именем). */
+const voicePath = (m: { id: string; archive: string }) => path.join(voiceDir(), m.id, m.archive);
+const voiceReady = (m: { id: string; archive: string }) => fs.existsSync(path.join(voicePath(m), 'tokens.txt'));
+
+export const voiceModels = (): VoiceModel[] =>
+  VOICE.map(({ archive: _a, kind: _k, ...v }) => {
+    const m = VOICE.find((x) => x.id === v.id)!;
+    return voiceReady(m) ? { ...v, path: voicePath(m) } : v;
+  });
+
+/** Скачанная модель: папка с файлами и как её запускать. */
+export function voiceModel(id: string): { dir: string; kind: VoiceKind } | null {
+  const m = VOICE.find((x) => x.id === id);
+  return m && voiceReady(m) ? { dir: voicePath(m), kind: m.kind } : null;
+}
+
+export const isVoiceModel = (id: string) => VOICE.some((x) => x.id === id);
+
+export async function startVoiceDownload(id: string) {
+  const m = VOICE.find((x) => x.id === id);
+  if (!m) throw new Error('нет такой модели');
+  const file = path.join(dataDir, 'downloads', m.archive + '.tar.bz2');
+  const haveMb = already(file) / MB;
+  await checkSpace(dataDir, m.sizeMb * 2.5 - haveMb);
+  run(id, m.sizeMb, async (job, signal) => {
+    job.doneMb = haveMb;
+    await fetchTo(`https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${m.archive}.tar.bz2`, file, signal, (n) => (job.doneMb += n / MB));
+    const dir = path.join(voiceDir(), m.id);
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.mkdir(dir, { recursive: true });
+    await unzip(file, dir);
+    if (!voiceReady(m)) throw new Error('в архиве нет модели');
+    await fsp.rm(file, { force: true });
+    return voicePath(m);
   });
 }
 

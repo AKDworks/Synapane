@@ -1,6 +1,6 @@
 /*
  * Логотипы семейств моделей. Картинки лежат в проекте (без интернета).
- * Источник — @lobehub/icons-static-svg, лицензия MIT.
+ * Источник — @lobehub/icons-static-svg, лицензия MIT. Логотипы моделей для голоса — аватары их организаций на GitHub.
  */
 import * as I from '../icons';
 import deepseek from '../assets/model-logos/deepseek.svg';
@@ -13,8 +13,14 @@ import mistral from '../assets/model-logos/mistral.svg';
 import nvidia from '../assets/model-logos/nvidia.svg';
 import qwen from '../assets/model-logos/qwen.svg';
 import zhipu from '../assets/model-logos/zhipu.svg';
+import salute from '../assets/model-logos/salute.png';
+import k2 from '../assets/model-logos/k2.png';
+import vosk from '../assets/model-logos/vosk.jpg';
+import moonshine from '../assets/model-logos/moonshine.png';
 
-const LOGOS: Record<string, string> = { qwen, gemma, nvidia, liquid, deepseek, mistral, meta, microsoft, zhipu, huggingface };
+const LOGOS: Record<string, string> = { qwen, gemma, nvidia, liquid, deepseek, mistral, meta, microsoft, zhipu, huggingface, salute, k2, vosk, moonshine };
+/** Квадратные картинки (аватары) — скругляем, как значок приложения. */
+const ROUND = new Set(['salute', 'k2', 'vosk', 'moonshine']);
 
 /** Семейство по названию файла модели: «Qwen4 14B» → qwen, «gemma 3 12b it» → gemma. */
 export function familyOf(name: string): string | undefined {
@@ -34,5 +40,6 @@ export function familyOf(name: string): string | undefined {
 /** Логотип семейства; неизвестное — обычный значок модели. */
 export function ModelLogo({ family, size = 20 }: { family?: string; size?: number }) {
   const src = family ? LOGOS[family] : undefined;
-  return src ? <img src={src} width={size} height={size} alt="" draggable={false} /> : <I.ModelFile size={size} />;
+  if (!src) return <I.ModelFile size={size} />;
+  return <img src={src} width={size} height={size} alt="" draggable={false} className={family && ROUND.has(family) ? 'logo-round' : undefined} />;
 }

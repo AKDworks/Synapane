@@ -5,7 +5,7 @@ import { Markdown } from './Markdown';
 import { Thinking } from './Thinking';
 import { ToolRuns } from './ToolRuns';
 import { WRITE_TOOLS } from '../agent';
-import { copyText, formatBytes, messageTime } from '../utils';
+import { copyText, formatBytes, formatSeconds, messageTime } from '../utils';
 
 export interface LiveInfo {
   /** Идёт генерация этого сообщения. */
@@ -113,6 +113,13 @@ function FileChips({ files }: { files: NonNullable<StoredMessage['files']> }) {
 }
 
 /** «32 минуты назад» — само обновляется раз в минуту (сообщение целиком не перерисовывается). */
+/** «Ответ за 2 мин 14 с» — сколько модель работала над ответом; у старых ответов — хотя бы время размышлений. */
+function spentLabel(m: StoredMessage): string | undefined {
+  if (m.stats?.durationMs) return `Ответ за ${formatSeconds(m.stats.durationMs)}`;
+  const think = (m.reasoningMs ?? 0) + (m.steps ?? []).reduce((s, x) => s + (x.reasoningMs ?? 0), 0);
+  return think >= 1000 ? `Размышления ${formatSeconds(think)}` : undefined;
+}
+
 function TimeAgo({ t }: { t: number }) {
   const [, tick] = useState(0);
   useEffect(() => {
@@ -176,7 +183,7 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
   const groups: AgentStep[] = [];
   for (const s of steps) {
     const last = groups[groups.length - 1];
-    if (last && !s.content && !s.reasoning) last.calls = [...last.calls, ...s.calls];
+    if (last && !last.note && !s.content && !s.reasoning) last.calls = [...last.calls, ...s.calls];
     else groups.push({ ...s });
   }
   // Модель пишет вызов сразу после действий, без слов — строка встаёт в тот же список
@@ -193,6 +200,8 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
           {s.reasoning && <Thinking text={s.reasoning} active={false} durationMs={s.reasoningMs} />}
           {s.content && <Markdown text={s.content} streaming={false} />}
           <ToolRuns runs={s.calls} />
+          {/* Написали агенту, пока он работал */}
+          {s.note && <div className="agent-note">{s.note}</div>}
         </div>
       ))}
       {waiting && (
@@ -214,6 +223,7 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
       )}
       {!streaming && (
         <div className="msg-footer">
+          {/* Действия — одинаковые тихие значки */}
           <CopyButton text={m.content} />
           {isLast && !busy && (
             <button className="icon-btn small" aria-label="Повторить ответ" onClick={onRegenerate}>
@@ -221,30 +231,28 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
             </button>
           )}
           {changedFiles && !m.undone && !busy && (
+            // С подписью: значок «повторить» рядом тоже круглый — без слова их легко спутать
             <button className="msg-undo" onClick={onUndo}>
               <I.Undo size={14} />
-              Откатить изменения
+              Откатить
             </button>
           )}
-          {m.undone && (
-            <span className="msg-stat">
-              <I.Undo size={13} />
-              Изменения откачены
+          {/* Сведения — одной тихой строкой через точку. «Остановлено» видно всегда,
+              время и скорость — только при наведении на ответ */}
+          <span className="msg-meta">
+            {m.stopped && <span>Остановлено</span>}
+            {m.undone && <span>Изменения откачены</span>}
+            {[spentLabel(m), m.stats && `${m.stats.tokensPerSecond.toFixed(1).replace('.', ',')} ток/с`]
+              .filter(Boolean)
+              .map((x, i) => (
+                <span key={i} className="msg-hover">
+                  {x}
+                </span>
+              ))}
+            <span className="msg-hover">
+              <TimeAgo t={m.createdAt} />
             </span>
-          )}
-          {m.stats && (
-            <span className="msg-stat">
-              <I.Speed size={14} />
-              {m.stats.tokensPerSecond.toFixed(1)} ток/с
-            </span>
-          )}
-          {m.stopped && (
-            <span className="msg-stat stopped">
-              <I.Stop size={12} />
-              Остановлено
-            </span>
-          )}
-          <TimeAgo t={m.createdAt} />
+          </span>
         </div>
       )}
     </div>

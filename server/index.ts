@@ -13,16 +13,17 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { Llama, gpuNearlyFull, type LlamaConfig } from './llama.ts';
+import { Llama, type LlamaConfig } from './llama.ts';
 import { GpuMonitor } from './gpu.ts';
 import { Store, safeId } from './store.ts';
 import { Folders, docsFolder, newFolder, openDocument, openOnTop, pickFile, pickFolder, previewFile, runTool, setUndoDir, undoTurn } from './agent.ts';
 import { stopAllCommands } from './terminal.ts';
 import { findModels, findServer, gpuSummary, modelsIn } from './setup.ts';
-import { cancelDownload, catalog, downloadedModel, downloads, initDownloads, llamaDir, modelsDir, startModelDownload, startServerDownload } from './download.ts';
+import { cancelDownload, catalog, downloadedModel, downloads, initDownloads, isVoiceModel, llamaDir, modelsDir, startModelDownload, startServerDownload, startVoiceDownload, voiceDir, voiceModels } from './download.ts';
+import { stopVoice, transcribe } from './voice.ts';
 import { listChatSummaries, listProjectSummaries, searchChats } from '../src/api/logic.ts';
 import { artifactsFromChats } from '../src/artifacts.ts';
-import type { ModelStatus, SetupChoice, SetupInfo } from '../src/api/types.ts';
+import type { ContextScale, ModelStatus, SetupChoice, SetupInfo } from '../src/api/types.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 // Папку данных можно переопределить (для проверок и переносной установки)
@@ -68,6 +69,8 @@ async function loadConfig(): Promise<{ cfg: Config; error?: string }> {
   }
   try {
     const user = JSON.parse(await fsp.readFile(file, 'utf8'));
+    // Раньше модель сидела на 8080 — этот порт любят и сайты, которые запускает агент. Переезжаем на редкий
+    if (user.llama?.port === 8080) delete user.llama.port;
     return { cfg: { ...example, ...user, llama: { ...example.llama, ...user.llama } } };
   } catch (e) {
     return { cfg: example, error: `Не получилось прочитать ${file}: ${(e as Error).message}` };
@@ -353,11 +356,19 @@ function launchMode(): 'app' | 'browser' {
 
 const llama = new Llama(cfg.llama, cfg.modelName, path.join(DATA, 'logs', 'llama.log'), path.join(DATA, 'state.json'));
 llama.scale = store.settings.model.contextScale;
+llama.onScaleLimited = (scale) => {
+  log('Память модели уменьшена до её предела: ×' + scale);
+  store.saveSettings({ ...store.settings, model: { ...store.settings.model, contextScale: scale as ContextScale } }).catch(() => {});
+};
 const gpu = new GpuMonitor();
 
-/** Модель с увеличенной памятью не запустилась или забила видеокарту почти до конца (дальше — тормоза). */
+/**
+ * Модель с увеличенной памятью не запустилась. Полная видеокарта — не повод: llama-server сам
+ * раскладывает модель так, чтобы влезла, и почти полная видеопамять у него — норма. Раньше по этому
+ * признаку модель перезагружалась второй раз, и компьютер надолго подвисал.
+ */
 function memoryTooBig(): boolean {
-  return llama.status.state === 'error' || (llama.status.state === 'ready' && gpuNearlyFull());
+  return llama.status.state === 'error';
 }
 
 /**
@@ -368,11 +379,11 @@ async function applyContextScale(scale: number) {
   log('Память модели: ×' + scale);
   await llama.restart(scale);
   if (scale > 1 && memoryTooBig()) {
-    log('Не влезла с памятью ×' + scale + ':', llama.status.state === 'error' ? llama.status.message : 'видеокарта заполнена');
+    log('Не влезла с памятью ×' + scale + ':', llama.status.state === 'error' ? llama.status.message : '');
     await store.saveSettings({ ...store.settings, model: { ...store.settings.model, contextScale: 1 } });
     await llama.restart(
       1,
-      `С памятью ×${scale} модель не влезла в видеокарту (компьютер начал бы тормозить) — вернул обычный размер.`,
+      `С памятью ×${scale} модель не запустилась, вернул обычный размер.`,
     );
   }
 }
@@ -396,9 +407,9 @@ function startModel() {
       // С увеличенной памятью не запустилась — пробуем обычный размер
       if (llama.scale > 1 && memoryTooBig()) {
         const scale = llama.scale;
-        log('Не влезла с памятью ×' + scale + ':', llama.status.state === 'error' ? llama.status.message : 'видеокарта заполнена');
+        log('Не влезла с памятью ×' + scale + ':', llama.status.state === 'error' ? llama.status.message : '');
         await store.saveSettings({ ...store.settings, model: { ...store.settings.model, contextScale: 1 } });
-        await llama.restart(1, `С памятью ×${scale} модель не влезла в видеокарту (компьютер начал бы тормозить) — вернул обычный размер.`);
+        await llama.restart(1, `С памятью ×${scale} модель не запустилась, вернул обычный размер.`);
       }
     })
     .catch((e) => (llama.status = { state: 'error', message: String(e) }));
@@ -444,6 +455,7 @@ async function applySetup(c: SetupChoice) {
     ui: { ...store.settings.ui, openIn: c.openIn },
     profile: { ...store.settings.profile, name: c.name.trim().slice(0, 40) },
     model: { ...store.settings.model, contextScale: c.contextScale, setupDone: true },
+    ...(c.voice !== undefined ? { voice: { model: c.voice } } : {}),
   });
   configError = undefined;
   log('Первоначальная настройка сохранена:', c.model);
@@ -477,6 +489,10 @@ function sendJson(res: http.ServerResponse, data: unknown, status = 200) {
 }
 
 async function readBody(req: http.IncomingMessage): Promise<string> {
+  return (await readRaw(req)).toString('utf8');
+}
+
+async function readRaw(req: http.IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
@@ -484,7 +500,7 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
     if (size > 64 * 1024 * 1024) throw new Error('Слишком большой запрос');
     chunks.push(c);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
 }
 
 async function serveStatic(urlPath: string, res: http.ServerResponse) {
@@ -573,8 +589,9 @@ function keepAlive(res: http.ServerResponse, standalone: boolean) {
  * Чужая страница в браузере тоже может отправить запрос на 127.0.0.1 — у неё будет чужой Origin.
  * Плюс требуем JSON: такой запрос с чужого сайта браузер без спроса не отправит.
  */
-function sameOrigin(req: http.IncomingMessage): boolean {
-  if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return false;
+function sameOrigin(req: http.IncomingMessage, type = 'application/json'): boolean {
+  // Такой тип чужой сайт не может прислать без отдельного разрешения браузера (CORS)
+  if (!String(req.headers['content-type'] ?? '').startsWith(type)) return false;
   const origin = req.headers.origin;
   if (!origin) return true;
   // Точный адрес окна Synapane — вместе с портом. Сайт, который агент запустил на localhost:5173,
@@ -645,9 +662,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   if (p === '/api/model/reveal' && m === 'POST') {
     if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
     const { model } = JSON.parse(await readBody(req)) as { model: string };
-    if (!model || !/\.gguf$/i.test(model) || !fs.existsSync(model)) return sendJson(res, { error: 'Не нашёл файл модели.' }, 400);
+    // Модель чата (.gguf) или папка голосовой модели в data/voice
+    const voice = !!model && path.resolve(model).toLowerCase().startsWith(voiceDir().toLowerCase() + path.sep);
+    if (!model || !(voice || /\.gguf$/i.test(model)) || !fs.existsSync(model)) return sendJson(res, { error: 'Не нашёл файл модели.' }, 400);
     openOnTop(path.resolve(model), true);
     return sendJson(res, { ok: true });
+  }
+  // Голосовой ввод: модели и распознавание (звук 16 кГц, моно, float32)
+  if (p === '/api/voice/models' && m === 'GET') return sendJson(res, voiceModels());
+  if (p === '/api/voice/transcribe' && m === 'POST') {
+    if (!sameOrigin(req, 'application/octet-stream')) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const id = store.settings.voice.model;
+    if (!id) return sendJson(res, { error: 'Модель для голоса не выбрана.' }, 400);
+    const raw = await readRaw(req);
+    const samples = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength - (raw.byteLength % 4)));
+    try {
+      return sendJson(res, { text: samples.length ? await transcribe(id, samples) : '' });
+    } catch (e) {
+      log('Голос:', (e as Error).message);
+      return sendJson(res, { error: (e as Error).message }, 500);
+    }
   }
   if (p === '/api/model/switch' && m === 'POST') {
     if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
@@ -668,6 +702,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const { id } = JSON.parse(await readBody(req)) as { id: string };
     try {
       if (id === 'server') await startServerDownload();
+      else if (isVoiceModel(String(id))) await startVoiceDownload(String(id));
       else await startModelDownload(String(id));
     } catch (e) {
       return sendJson(res, { error: `Не удалось скачать: ${(e as Error).message}` }, 400);
@@ -865,6 +900,7 @@ function shutdown(reason: string) {
   llama.stop();
   gpu.stop();
   stopAllCommands();
+  stopVoice();
   server.close();
   setTimeout(() => process.exit(0), 300);
 }
@@ -873,6 +909,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('exit', () => {
   llama.stop();
   stopAllCommands();
+  stopVoice();
 });
 
 // Все окна закрыты дольше нескольких секунд (перезагрузка страницы успевает переподключиться) — выключаемся.

@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as I from '../icons';
-import { api, type ArtifactSummary, type ChatSummary, type SearchResult, type SetupInfo } from '../api';
-import { DownloadRow, FitLabel, gb, useDownloads } from './SetupWizard';
+import { api, type ArtifactSummary, type ChatSummary, type SearchResult, type SetupInfo, type VoiceModel } from '../api';
+import { DownloadRow, FitLabel, VoiceDesc, gb, useDownloads } from './SetupWizard';
 import { ModelLogo, familyOf } from './ModelLogo';
 import { LANG_LABEL } from '../artifacts';
 import { ArtifactFrame } from './Artifact';
 import { listTime } from '../utils';
+import { useSlidingThumb } from './Overlays';
 
 // ---------- Поиск по чатам (Ctrl+K) ----------
 
@@ -123,80 +124,21 @@ export function SearchModal({
   );
 }
 
-// ---------- Страницы-заглушки ----------
-
-export function Placeholder({
-  icon,
-  title,
-  lead,
-  features,
-  action,
-  onAction,
-}: {
-  icon: ReactNode;
-  title: string;
-  lead: string;
-  features: { icon: ReactNode; title: string; text: string }[];
-  action: string;
-  /** Без обработчика кнопка выключена и показывается «Скоро». */
-  onAction?: () => void;
-}) {
-  return (
-    <div className="page">
-      <div className="page-inner">
-        <div className="page-header">
-          <h1>{title}</h1>
-          <button className="btn primary" disabled={!onAction} aria-label={onAction ? undefined : 'Появится после MVP'} onClick={onAction}>
-            <I.Plus size={16} /> {action}
-          </button>
-        </div>
-        <div className="page-empty">
-          <div className="page-empty-icon">{icon}</div>
-          {!onAction && <div className="page-soon">Скоро</div>}
-          <p>{lead}</p>
-          <div className="page-features">
-            {features.map((f) => (
-              <div key={f.title} className="page-feature">
-                <span className="page-feature-icon">{f.icon}</span>
-                <div>
-                  <div className="page-feature-title">{f.title}</div>
-                  <div className="page-feature-text">{f.text}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function ArtifactsPage({ onOpen }: { onOpen: (a: ArtifactSummary) => void }) {
+/** «Артефакты»: всё, что модель сделала в чатах. «Новый артефакт» открывает новый чат. */
+export function ArtifactsPage({ onOpen, onNew }: { onOpen: (a: ArtifactSummary) => void; onNew: () => void }) {
   const [list, setList] = useState<ArtifactSummary[] | null>(null);
   useEffect(() => {
     api.listArtifacts().then(setList);
   }, []);
-  if (list && list.length === 0) {
-    return (
-      <Placeholder
-        icon={<I.Artifacts size={30} />}
-        title="Артефакты"
-        action="Новый артефакт"
-        lead="Попросите модель сделать страницу, мини-игру, калькулятор или рисунок — он откроется справа от чата и будет работать прямо здесь, без интернета. Все созданные артефакты соберутся на этой странице."
-        features={[
-          { icon: <I.Code size={16} />, title: 'Страницы и приложения', text: 'HTML, CSS и JavaScript запускаются в окне рядом с чатом.' },
-          { icon: <I.Shapes size={16} />, title: 'Рисунки и схемы', text: 'SVG-картинки и диаграммы.' },
-          { icon: <I.File size={16} />, title: 'Можно скачать', text: 'Любой артефакт сохраняется файлом в один клик.' },
-        ]}
-      />
-    );
-  }
   return (
     <div className="page">
       <div className="page-inner wide">
         <div className="page-header">
           <h1>Артефакты</h1>
-          {list && <span className="page-count">{list.length}</span>}
+          {!!list?.length && <span className="page-count">{list.length}</span>}
+          <button className="btn primary" onClick={onNew}>
+            <I.Plus size={16} /> Новый артефакт
+          </button>
         </div>
         <div className="artifact-grid">
           {(list ?? []).map((a) => (
@@ -234,7 +176,144 @@ export async function refreshModels() {
   return modelsCache;
 }
 
-export function ModelsPage({ onSwitched }: { onSwitched: () => void }) {
+export function ModelsPage({
+  tab,
+  onTab,
+  onSwitched,
+  voiceModel,
+  onVoiceModel,
+}: {
+  tab: 'chat' | 'voice';
+  onTab: (t: 'chat' | 'voice') => void;
+  onSwitched: () => void;
+  voiceModel: string | null;
+  onVoiceModel: (id: string) => void;
+}) {
+  // Подложка переключателя плавно едет к выбранной вкладке, как в настройках
+  const tabsRef = useSlidingThumb<HTMLDivElement>(tab);
+  return (
+    <div className="page">
+      <div className="page-inner">
+        <div className="page-header with-lead">
+          <h1>Модели</h1>
+        </div>
+        <div className="segmented models-tabs" role="tablist" ref={tabsRef}>
+          <button role="tab" aria-selected={tab === 'chat'} className={tab === 'chat' ? 'on' : ''} onClick={() => onTab('chat')}>
+            Для чата
+          </button>
+          <button role="tab" aria-selected={tab === 'voice'} className={tab === 'voice' ? 'on' : ''} onClick={() => onTab('voice')}>
+            Для голоса
+          </button>
+        </div>
+        {/* key — при смене вкладки содержимое плавно появляется заново */}
+        <div className="models-tab" key={tab}>
+          {tab === 'chat' ? <ChatModels onSwitched={onSwitched} /> : <VoiceModels current={voiceModel} onPick={onVoiceModel} />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Модели для голосового ввода: скачать, выбрать, показать в Проводнике. Работают на процессоре. */
+function VoiceModels({ current, onPick }: { current: string | null; onPick: (id: string) => void }) {
+  const [list, setList] = useState<VoiceModel[] | null>(null);
+  const [error, setError] = useState('');
+  const load = () => api.getVoiceModels().then(setList, (e) => setError((e as Error).message));
+  useEffect(() => {
+    load();
+  }, []);
+  const { jobs, start, stop, error: dlError } = useDownloads(undefined, (d) => {
+    load();
+    // Первая скачанная модель сразу становится рабочей — микрофон готов
+    if (!current) onPick(d.id);
+  });
+  const have = (list ?? []).filter((v) => v.path);
+  const more = (list ?? []).filter((v) => !v.path);
+  return (
+    <>
+      <p className="page-lead">
+        Модели распознавания речи для голосового ввода. Работают на процессоре и не занимают видеопамять, поэтому не мешают
+        модели чата.
+      </p>
+      {!list ? (
+        error ? (
+          <p className="setup-error">{error}</p>
+        ) : (
+          <div className="models-list models-skeleton tall" aria-busy="true">
+            {[0, 1].map((i) => (
+              <div key={i} className="models-skel-row" />
+            ))}
+          </div>
+        )
+      ) : (
+        <div className="models-content">
+          {have.length > 0 && (
+            <>
+              <div className="menu-label models-label">Скачанные</div>
+              <div className="models-list">
+                {have.map((v) => (
+                  <div key={v.id} className={'setup-dl' + (v.id === current ? ' current' : '')}>
+                    <span className="setup-choice-icon">
+                      <ModelLogo family={v.family} />
+                    </span>
+                    <span className="setup-choice-text">
+                      <span className="setup-choice-title">{v.name}</span>
+                      <span className="setup-choice-desc">
+                        <VoiceDesc v={v} />
+                      </span>
+                    </span>
+                    <button className="icon-btn small setup-hf" aria-label="Страница модели на Hugging Face" onClick={() => window.open(v.link, '_blank', 'noopener')}>
+                      <ModelLogo family="huggingface" size={18} />
+                    </button>
+                    <button
+                      className="icon-btn small"
+                      aria-label="Показать в Проводнике"
+                      onClick={() => api.revealModel(v.path!).catch((e) => setError((e as Error).message))}
+                    >
+                      <I.Folder size={16} />
+                    </button>
+                    {v.id === current ? (
+                      <span className="models-current">
+                        <I.Check size={14} />
+                        Включена
+                      </span>
+                    ) : (
+                      <button className="btn small" onClick={() => onPick(v.id)}>
+                        Включить
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+          {more.length > 0 && (
+            <>
+              <div className="menu-label models-label">Можно скачать</div>
+              <div className="models-list">
+                {more.map((v) => (
+                  <DownloadRow
+                    key={v.id}
+                    title={v.name}
+                    icon={<ModelLogo family={v.family} />}
+                    link={v.link}
+                    desc={<VoiceDesc v={v} />}
+                    job={jobs[v.id]}
+                    onStart={() => start(v.id)}
+                    onStop={() => stop(v.id)}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+          {(error || dlError) && <p className="setup-error">{error || dlError}</p>}
+        </div>
+      )}
+    </>
+  );
+}
+
+function ChatModels({ onSwitched }: { onSwitched: () => void }) {
   const [info, setInfo] = useState<SetupInfo | null>(modelsCache);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -279,99 +358,97 @@ export function ModelsPage({ onSwitched }: { onSwitched: () => void }) {
   const catalog = (info?.catalog ?? []).filter((c) => !(c.path && installed.has(c.path.toLowerCase())));
 
   return (
-    <div className="page">
-      <div className="page-inner">
-        <div className="page-header with-lead">
-          <h1>Модели</h1>
-        </div>
-        <p className="page-lead">
-          Здесь собраны модели, с которыми Synapane работает качественно и стабильно. Выберите подходящую по размеру
-          видеокарты. Подойдут и другие модели в формате GGUF: добавьте свой файл или найдите нужную версию на Hugging Face.
-        </p>
-        {!info ? (
-          error ? (
-            <p className="setup-error">{error}</p>
-          ) : (
-            // Пока ищем модели на дисках — заготовки строк, чтобы страница не прыгала
-            <div className="models-list models-skeleton" aria-busy="true">
-              {[0, 1, 2].map((i) => (
-                <div key={i} className="models-skel-row" />
-              ))}
-            </div>
-          )
+    <>
+      <p className="page-lead">
+        Здесь собраны модели, с которыми Synapane работает качественно и стабильно. Выберите подходящую по размеру
+        видеокарты. Подойдут и другие модели в формате GGUF: добавьте свой файл или найдите нужную версию на Hugging Face.
+      </p>
+      {!info ? (
+        error ? (
+          <p className="setup-error">{error}</p>
         ) : (
-          <div className="models-content">
-            <div className="menu-label models-label">Скачанные</div>
-            <div className="models-list">
-              {info.models.length === 0 && <p className="models-empty">Пока ни одной — скачайте модель ниже или добавьте свой файл.</p>}
-              {info.models.map((m) => {
-                const current = m.path.toLowerCase() === info.model?.toLowerCase();
-                return (
-                  <div key={m.path} className={'setup-dl' + (current ? ' current' : '')}>
-                    <span className="setup-choice-icon">
-                      <ModelLogo family={familyOf(m.name)} />
-                    </span>
-                    <span className="setup-choice-text">
-                      <span className="setup-choice-title">{m.name}</span>
-                      <span className="setup-choice-desc">
-                        {gb(m.sizeMb)} ГБ
-                        <FitLabel name={m.name} sizeMb={m.sizeMb} info={info} />
-                      </span>
-                    </span>
-                    <button
-                      className="icon-btn small"
-                      aria-label="Показать в Проводнике"
-                      onClick={() => api.revealModel(m.path).catch((e) => setError((e as Error).message))}
-                    >
-                      <I.Folder size={16} />
-                    </button>
-                    {current ? (
-                      <span className="models-current">
-                        <I.Check size={14} />
-                        Включена
-                      </span>
-                    ) : (
-                      <button className="btn small" disabled={!!busy} onClick={() => switchTo(m.path)}>
-                        {busy === m.path ? 'Включаю…' : 'Включить'}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-              <button className="btn small models-add" onClick={pick}>
-                <I.Folder size={13} />
-                Добавить свой файл .gguf
-              </button>
-            </div>
-            {catalog.length > 0 && (
-              <>
-                <div className="menu-label models-label">Можно скачать</div>
-                <div className="models-list">
-                  {catalog.map((c) => (
-                    <DownloadRow
-                      key={c.id}
-                      title={c.name}
-                      icon={<ModelLogo family={c.family} />}
-                      link={c.link}
-                      desc={
-                        <>
-                          {gb(c.sizeMb)} ГБ · {c.desc}
-                          <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
-                        </>
-                      }
-                      job={jobs[c.id]}
-                      onStart={() => start(c.id)}
-                      onStop={() => stop(c.id)}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-            {(error || dlError) && <p className="setup-error">{error || dlError}</p>}
+          // Пока ищем модели на дисках — заготовки строк, чтобы страница не прыгала
+          <div className="models-list models-skeleton" aria-busy="true">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="models-skel-row" />
+            ))}
           </div>
-        )}
-      </div>
-    </div>
+        )
+      ) : (
+        <div className="models-content">
+          <div className="menu-label models-label">Скачанные</div>
+          <div className="models-list">
+            {info.models.length === 0 && <p className="models-empty">Пока ни одной — скачайте модель ниже или добавьте свой файл.</p>}
+            {info.models.map((m) => {
+              const current = m.path.toLowerCase() === info.model?.toLowerCase();
+              return (
+                <div key={m.path} className={'setup-dl' + (current ? ' current' : '')}>
+                  <span className="setup-choice-icon">
+                    <ModelLogo family={familyOf(m.name)} />
+                  </span>
+                  <span className="setup-choice-text">
+                    <span className="setup-choice-title">{m.name}</span>
+                    <span className="setup-choice-desc">
+                      {gb(m.sizeMb)} ГБ
+                      <FitLabel name={m.name} sizeMb={m.sizeMb} info={info} />
+                    </span>
+                  </span>
+                  <button
+                    className="icon-btn small"
+                    aria-label="Показать в Проводнике"
+                    onClick={() => api.revealModel(m.path).catch((e) => setError((e as Error).message))}
+                  >
+                    <I.Folder size={16} />
+                  </button>
+                  {current ? (
+                    <span className="models-current">
+                      <I.Check size={14} />
+                      Включена
+                    </span>
+                  ) : (
+                    <button className="btn small" disabled={!!busy} onClick={() => switchTo(m.path)}>
+                      {busy === m.path ? 'Включаю…' : 'Включить'}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            <button className="btn small models-add" onClick={pick}>
+              <I.Folder size={13} />
+              Добавить свой файл .gguf
+            </button>
+          </div>
+          {catalog.length > 0 && (
+            <>
+              <div className="menu-label models-label">Можно скачать</div>
+              <div className="models-list">
+                {catalog.map((c) => (
+                  <DownloadRow
+                    key={c.id}
+                    title={c.name}
+                    icon={<ModelLogo family={c.family} />}
+                    link={c.link}
+                    desc={
+                      <>
+                        <span className="model-desc">{c.desc}</span>
+                        <span className="model-meta">
+                          {gb(c.sizeMb)} ГБ
+                          <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
+                        </span>
+                      </>
+                    }
+                    job={jobs[c.id]}
+                    onStart={() => start(c.id)}
+                    onStop={() => stop(c.id)}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+          {(error || dlError) && <p className="setup-error">{error || dlError}</p>}
+        </div>
+      )}
+    </>
   );
 }
 

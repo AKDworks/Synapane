@@ -38,6 +38,7 @@ export const Mic = make(P.Microphone, 'Mic');
 export const Send = make(P.ArrowUp, 'Send');
 export const Stop = make(P.Stop, 'Stop');
 export const Close = make(P.X, 'Close');
+export const Clock = make(P.Clock, 'Clock');
 export const Copy = make(P.Copy, 'Copy');
 export const Check = make(P.Check, 'Check');
 export const Speed = make(P.Fire, 'Speed');
@@ -90,7 +91,8 @@ export const OpenBrowser = make(P.Compass, 'OpenBrowser');
 // Агент: терминал, просмотр сайта, откат
 export const TerminalCmd = make(P.TerminalWindow, 'TerminalCmd');
 export const Eye = make(P.Eye, 'Eye');
-export const Undo = make(P.ArrowCounterClockwise, 'Undo');
+export const Globe = make(P.Globe, 'Globe');
+export const Undo = make(P.ArrowUUpLeft, 'Undo');
 export const External = make(P.ArrowSquareOut, 'External');
 export const Shield = make(P.ShieldCheck, 'Shield');
 export const ShieldWarn = make(P.ShieldWarning, 'ShieldWarn');

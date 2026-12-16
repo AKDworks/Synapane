@@ -86,6 +86,16 @@ interface Background {
 const background = new Map<string, Background>();
 let bgCounter = 0;
 
+/**
+ * Команды, которые остановили бы сам Synapane: он работает на Node.js, модель — в llama-server.
+ * «Остановить все node» (Get-Process node | Stop-Process, taskkill /IM node.exe) убивает и помощник Synapane.
+ */
+const STOP = /\b(stop-process|spps|taskkill|kill|killall|pkill)\b/i;
+const OURS = /\b(node|llama-server|powershell|pwsh|msedge)(\.exe)?\b/i;
+export function killsSynapane(command: string): boolean {
+  return STOP.test(command) && OURS.test(command) && !/\bkill-port\b/i.test(command);
+}
+
 /** Выполнить команду. root — рабочая папка (для учёта фоновых), cwd — где запускать. */
 export function runCommand(
   root: string,
@@ -93,6 +103,13 @@ export function runCommand(
   command: string,
   opts: { background?: boolean; timeoutS?: number; signal?: AbortSignal },
 ): Promise<CommandResult> {
+  if (killsSynapane(command))
+    return Promise.resolve({
+      ok: false,
+      output:
+        'Не выполнено: команда остановила бы сам Synapane (он работает на Node.js) и модель. ' +
+        'Останавливай только свои фоновые команды — stop_command с их id. Занят порт — запусти сервер на другом.',
+    });
   if (opts.background && [...background.values()].filter((b) => b.root === root).length >= MAX_BG)
     return Promise.resolve({
       ok: false,

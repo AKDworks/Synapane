@@ -2,9 +2,10 @@
  * Значок видеокарты под полем ввода и окно при наведении:
  * шкала-«заряд» видеопамяти, график нагрузки за минуту, скорость ответа, нагрев и «Освободить».
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import * as I from '../icons';
 import { api, type GpuInfo } from '../api';
+import { useDismiss } from './Overlays';
 
 const gb = (mb: number) => (mb / 1024).toFixed(1).replace('.', ',');
 
@@ -42,6 +43,9 @@ export function GpuMeter({
   const [gpu, setGpu] = useState<GpuInfo | null>(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Окно открывается нажатием (не наведением): мышь, идущая к микрофону, его не задевает
+  const ref = useRef<HTMLDivElement>(null);
+  useDismiss(open, () => setOpen(false), ref);
 
   // Окно открыто — обновляем каждые 2 с (как приходят данные), закрыто — изредка, ради цвета значка
   useEffect(() => {
@@ -81,13 +85,14 @@ export function GpuMeter({
 
   return (
     <div
-      className={'gpu-meter ' + level}
+      ref={ref}
+      className={'gpu-meter ' + level + (open ? ' open' : '')}
       tabIndex={0}
+      role="button"
+      aria-expanded={open}
       aria-label={`Видеокарта: свободно ${gb(free)} ГБ из ${Math.round(gpu.totalMb / 1024)}`}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
-      onBlur={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setOpen(false)}
+      onClick={(e: MouseEvent) => !(e.target as HTMLElement).closest('.gpu-pop') && setOpen((o) => !o)}
+      onKeyDown={(e: KeyboardEvent) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), setOpen((o) => !o))}
     >
       <I.Gpu size={17} />
       <div className="gpu-pop">

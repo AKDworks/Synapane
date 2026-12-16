@@ -87,6 +87,8 @@ export interface MessageStats {
   tokensPerSecond: number;
   /** Точный размер запроса в токенах (сообщила модель) — по нему уточняется окно «Контекст». */
   promptTokens?: number;
+  /** Сколько модель работала над ответом целиком: размышления, текст, шаги агента. */
+  durationMs?: number;
 }
 
 /** Прикреплённый текстовый файл (содержимое уходит в модель как текст). */
@@ -133,6 +135,8 @@ export interface AgentStep {
   reasoning?: string;
   reasoningMs?: number;
   calls: ToolRun[];
+  /** Что пользователь написал, пока агент работал: модель получила это после этого шага. */
+  note?: string;
 }
 
 /** Один вызов инструмента и его судьба. */
@@ -160,6 +164,9 @@ export interface ToolInfo {
   lines?: number;
   created?: boolean;
   replaced?: number;
+  /** Прочитана часть файла (read_file): строки from–to из lines. */
+  from?: number;
+  to?: number;
   /** Сколько файлов и папок показано (list_files). */
   entries?: number;
   /** Команда: код выхода, найденный адрес (http://localhost:5173), id фоновой команды. */
@@ -250,9 +257,8 @@ export interface Settings {
     instructions: string;
   };
   voice: {
-    /** Выключено: whisper не запускается, кнопки микрофона нет. */
-    enabled: boolean;
-    language: 'ru' | 'auto';
+    /** Модель распознавания речи (id из voiceModels); null — голосовой ввод ещё не настроен. */
+    model: string | null;
   };
   ui: {
     sidebarWidth: number;
@@ -282,7 +288,7 @@ export interface Settings {
      * Во сколько раз увеличить память модели (контекст) против data/config.json.
      * Больше — длиннее разговоры, но медленнее и нужно больше видеопамяти.
      */
-    contextScale: 1 | 2 | 4;
+    contextScale: ContextScale;
     /** Первоначальная настройка пройдена. Нет — сначала показываем её, модель не запускаем. */
     setupDone: boolean;
   };
@@ -298,7 +304,7 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   version: 1,
   profile: { name: '', instructions: '' },
-  voice: { enabled: false, language: 'ru' },
+  voice: { model: null },
   ui: {
     sidebarWidth: 288,
     sidebarCollapsed: false,
@@ -307,12 +313,16 @@ export const DEFAULT_SETTINGS: Settings = {
     textSize: 'md',
     chatWidth: 'normal',
     sendKey: 'enter',
-    openIn: 'app',
+    openIn: 'browser',
   },
   chat: { reasoning: 'max', temperature: 0.7, maxTokens: 0, autoCompact: true },
   model: { contextScale: 1, setupDone: false },
   agent: { mode: 'auto' },
 };
+
+/** Во сколько раз память модели больше обычной (обычная — contextSize из config.json, 8 тыс.). */
+export type ContextScale = 1 | 2 | 4 | 8 | 16 | 32;
+export const CONTEXT_SCALES: ContextScale[] = [1, 2, 4, 8, 16, 32];
 
 export type ReasoningLevel = 'off' | 'low' | 'medium' | 'max';
 
@@ -380,6 +390,8 @@ export interface SetupModel {
   /** Имя без .gguf и хвоста квантования. */
   name: string;
   sizeMb: number;
+  /** Предел памяти модели в токенах (из файла); нет — неизвестен. */
+  maxContext?: number;
 }
 
 /** Проверенная модель, которую можно скачать прямо в мастере. */
@@ -394,6 +406,21 @@ export interface CatalogModel {
   /** Размер самой модели (без файла для картинок), МБ — по нему видно, влезет ли в видеокарту. */
   sizeMb: number;
   /** Уже скачана — путь к файлу модели. */
+  path?: string;
+}
+
+/** Модель распознавания речи для голосового ввода (работает на процессоре). */
+export interface VoiceModel {
+  id: string;
+  name: string;
+  author: string;
+  /** Логотип (ModelLogo) и страница модели на Hugging Face. */
+  family: string;
+  link: string;
+  desc: string;
+  langs: string;
+  sizeMb: number;
+  /** Скачана — папка с моделью. */
   path?: string;
 }
 
@@ -423,7 +450,7 @@ export interface SetupInfo {
   ramMb: number;
   /** Обычный размер памяти модели — от него «×2» и «×4». */
   baseContextSize: number;
-  contextScale: 1 | 2 | 4;
+  contextScale: ContextScale;
   name: string;
   /** Что можно скачать, если своего нет. */
   catalog: CatalogModel[];
@@ -436,8 +463,10 @@ export interface SetupChoice {
   openIn: 'app' | 'browser';
   server: string;
   model: string;
-  contextScale: 1 | 2 | 4;
+  contextScale: ContextScale;
   name: string;
+  /** Модель для голоса; не передали — оставить как было (шаг пропустили или «Модели» сменили позже). */
+  voice?: string | null;
 }
 
 /** Видеокарта (окно под полем ввода). Мегабайты. */
@@ -464,6 +493,8 @@ export type ModelStatus =
       contextSize: number;
       /** Обычный размер памяти из data/config.json — от него считаются «×2» и «×4» в настройках. */
       baseContextSize?: number;
+      /** Предел памяти этой модели (из файла .gguf): размеры больше него недоступны. */
+      maxContextSize?: number;
       /** Сообщение для пользователя после перезапуска (например, «не хватило видеопамяти»). */
       notice?: string;
       /** Модель выгружена кнопкой «Освободить»: загрузится снова при следующем сообщении. */
@@ -497,6 +528,10 @@ export interface SynapaneApi {
   switchModel(model: string): Promise<void>;
   /** Показать файл модели в Проводнике. */
   revealModel(model: string): Promise<void>;
+  /** Модели для голосового ввода (скачиваются тем же startDownload). */
+  getVoiceModels(): Promise<VoiceModel[]>;
+  /** Распознать речь: звук 16 кГц, моно. */
+  transcribe(samples: Float32Array): Promise<string>;
   /** «Попробовать снова» на экране ошибки запуска. */
   retryStart(): Promise<void>;
   /** Видеокарта; null — нет NVIDIA или данных ещё нет. */

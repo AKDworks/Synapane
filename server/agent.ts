@@ -372,7 +372,7 @@ async function readFile(root: string, a: Args): Promise<ToolResult> {
   const partial = from > 1 || to < total;
   const head = partial ? `${shown} — строки ${from}–${to} из ${total}:` : `${shown} (${linesWord(total)}):`;
   const tail = to < total ? `\n…дальше: read_file с offset=${to + 1}` : '';
-  return { ok: true, output: `${head}\n${body}${tail}`, info: { lines: total } };
+  return { ok: true, output: `${head}\n${body}${tail}`, info: { lines: total, ...(partial ? { from, to } : {}) } };
 }
 
 async function writeFile(root: string, a: Args, ctx: ToolContext): Promise<ToolResult> {

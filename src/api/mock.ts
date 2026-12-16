@@ -5,6 +5,7 @@
 import type {
   CatalogModel,
   DownloadState,
+  VoiceModel,
   ApiMessage,
   ChatCompletionChunk,
   ChatCompletionRequest,
@@ -56,10 +57,10 @@ setInterval(sampleGpu, 2000);
 // ---------- Первоначальная настройка (заглушка: выдуманные пути и модели) ----------
 const MOCK_MODELS_DIR = 'C:\\llama.cpp\\models';
 const MOCK_MODELS: SetupModel[] = [
-  { path: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-IQ3_M.gguf', name: 'Qwen4 35B A3B', sizeMb: 14_850 },
-  { path: MOCK_MODELS_DIR + '\\Qwen4-14B-Q4_K_M.gguf', name: 'Qwen4 14B', sizeMb: 8_700 },
-  { path: MOCK_MODELS_DIR + '\\Gemma-3-12B-it-Q4_K_M.gguf', name: 'Gemma 3 12B it', sizeMb: 7_300 },
-  { path: MOCK_MODELS_DIR + '\\Qwen4-4B-Q8_0.gguf', name: 'Qwen4 4B', sizeMb: 4_100 },
+  { path: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-IQ3_M.gguf', name: 'Qwen4 35B A3B', sizeMb: 14_850, maxContext: 262_144 },
+  { path: MOCK_MODELS_DIR + '\\Qwen4-14B-Q4_K_M.gguf', name: 'Qwen4 14B', sizeMb: 8_700, maxContext: 262_144 },
+  { path: MOCK_MODELS_DIR + '\\Gemma-3-12B-it-Q4_K_M.gguf', name: 'Gemma 3 12B it', sizeMb: 7_300, maxContext: 131_072 },
+  { path: MOCK_MODELS_DIR + '\\Qwen4-4B-Q8_0.gguf', name: 'Qwen4 4B', sizeMb: 4_100, maxContext: 32_768 },
 ];
 /** ?fresh — мастер как на новом компьютере: ни llama-server, ни моделей (проверить скачивание). */
 const fresh = new URLSearchParams(window.location.search).has('fresh');
@@ -76,9 +77,18 @@ const MOCK_CATALOG: CatalogModel[] = [
   { id: 'glm-4.7-flash', name: 'GLM-4.7-Flash 30B A3B', family: 'zhipu', desc: 'Сильна в коде и работе с инструментами, только текст', sizeMb: 16709, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=GLM-4.7-Flash' },
 ];
 /** Заглушка скачивания: полоска идёт около 8 секунд. */
+/** Модели для голоса (как на сервере); скачанных в заглушке сначала нет. */
+const MOCK_VOICE: VoiceModel[] = [
+  { id: 'gigaam-v4', name: 'GigaAM v4', author: 'Сбер', family: 'salute', link: 'https://huggingface.co/ai-sage/GigaAM-v4', desc: 'Лучшая точность для русского, сама ставит знаки препинания', langs: 'Русский, английский', sizeMb: 159 },
+  { id: 'zipformer-ru', name: 'Zipformer RU', author: 'k2', family: 'k2', link: 'https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-ru-2025-04-20', desc: 'Лёгкая модель для слабых компьютеров', langs: 'Русский', sizeMb: 57 },
+  { id: 'vosk-small-ru', name: 'Vosk Small RU', author: 'Alpha Cephei', family: 'vosk', link: 'https://huggingface.co/alphacep/vosk-model-small-ru', desc: 'Самая лёгкая, подойдёт любому компьютеру', langs: 'Русский', sizeMb: 23 },
+  { id: 'moonshine-base-en', name: 'Moonshine Base', author: 'Moonshine AI', family: 'moonshine', link: 'https://huggingface.co/moonshine-ai/moonshine-base', desc: 'Быстрая и точная для английского', langs: 'Английский', sizeMb: 106 },
+];
+
 const mockJobs = new Map<string, DownloadState>();
 function mockDownload(id: string) {
-  const totalMb = id === 'server' ? 624 : (MOCK_CATALOG.find((c) => c.id === id)?.sizeMb ?? 1000);
+  const voice = MOCK_VOICE.find((v) => v.id === id);
+  const totalMb = id === 'server' ? 624 : (voice?.sizeMb ?? MOCK_CATALOG.find((c) => c.id === id)?.sizeMb ?? 1000);
   const job: DownloadState = { id, state: 'running', doneMb: mockJobs.get(id)?.doneMb ?? 0, totalMb };
   mockJobs.set(id, job);
   const t = window.setInterval(() => {
@@ -88,7 +98,8 @@ function mockDownload(id: string) {
       window.clearInterval(t);
       job.state = 'done';
       job.path = id === 'server' ? 'C:\\Synapane\\data\\llama.cpp\\llama-server.exe' : `C:\\Synapane\\data\\models\\${id}\\${id}.gguf`;
-      if (id !== 'server') {
+      if (voice) voice.path = `C:\\Synapane\\data\\voice\\${id}`;
+      else if (id !== 'server') {
         const c = MOCK_CATALOG.find((x) => x.id === id)!;
         c.path = job.path;
         MOCK_MODELS.push({ path: job.path, name: c.name, sizeMb: c.sizeMb });
@@ -498,15 +509,16 @@ export const mockApi: SynapaneApi = {
     if (elapsed < loadingMs) {
       const progress = elapsed / loadingMs;
       const message =
-        progress < 0.35 ? 'Запускаю llama-server…' : progress < 0.8 ? 'Загружаю модель в видеокарту…' : 'Почти готово…';
+        progress < 0.1 ? 'Запускаю llama-server…' : progress < 0.85 ? 'Читаю модель с диска…' : progress < 0.92 ? 'Готовлю память модели…' : 'Почти готово…';
       return { state: 'loading', progress, message };
     }
     // Заглушка изображает модель автора; настоящий сервер спросит это у llama-server
     return {
       state: 'ready',
       model: mockModelName,
-      contextSize: 16384 * settings.model.contextScale,
-      baseContextSize: 16384,
+      contextSize: 8192 * settings.model.contextScale,
+      baseContextSize: 8192,
+      maxContextSize: MOCK_MODELS.find((m) => m.name === mockModelName)?.maxContext ?? 131_072,
       ...(asleep ? { asleep: true } : {}),
     };
   },
@@ -520,7 +532,7 @@ export const mockApi: SynapaneApi = {
       models: fresh ? MOCK_MODELS.filter((m) => m.path.includes('Synapane')) : MOCK_MODELS,
       gpu: { name: 'NVIDIA GeForce RTX 4070', totalMb: GPU_TOTAL },
       ramMb: 32768,
-      baseContextSize: 16384,
+      baseContextSize: 8192,
       contextScale: settings.model.contextScale,
       name: settings.profile.name,
       catalog: MOCK_CATALOG,
@@ -539,6 +551,15 @@ export const mockApi: SynapaneApi = {
   },
   async revealModel(model) {
     console.info('Показать в Проводнике:', model);
+  },
+  async getVoiceModels() {
+    return MOCK_VOICE.map((v) => ({ ...v }));
+  },
+  async transcribe(samples) {
+    // Заглушка не слышит: отвечаем примером, по длине записи понятно, что звук дошёл
+    await delay(600);
+    const sec = samples.length / 16000;
+    return sec < 0.3 ? '' : `Пример распознанной речи, запись ${sec.toFixed(1)} с.`;
   },
   async getDownloads() {
     return [...mockJobs.values()].map((j) => ({ ...j }));
@@ -562,6 +583,7 @@ export const mockApi: SynapaneApi = {
       ui: { ...settings.ui, openIn: c.openIn },
       profile: { ...settings.profile, name: c.name.trim() },
       model: { ...settings.model, contextScale: c.contextScale, setupDone: true },
+      ...(c.voice !== undefined ? { voice: { model: c.voice } } : {}),
     };
     sessionStorage.setItem('mock-setup-done', '1');
     startedAt = Date.now();

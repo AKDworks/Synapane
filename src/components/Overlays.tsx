@@ -3,8 +3,14 @@ import * as I from '../icons';
 import type { ModelStatus } from '../api';
 import { Logo } from './Logo';
 
-/** Пока модель грузится в видеокарту, компьютер лучше не трогать — напоминаем, чередуя со статусом. */
-const LOADING_HINT = 'Не трогайте компьютер до конца загрузки';
+/** Подсказки во время загрузки: чередуются с этапом («Читаю модель с диска…»). */
+const LOADING_HINTS = [
+  'Пока модель грузится, лучше не запускать игры',
+  'Первый запуск после включения компьютера дольше обычного',
+  'Чем больше память модели, тем дольше загрузка',
+  'Модель грузится один раз, дальше ответы приходят сразу',
+  'Всё работает на вашем компьютере, без интернета',
+];
 
 /** Запуск не удался: понятный текст, «Попробовать снова» и подробности для знающих — свёрнуты. */
 function StartError({ status, onRetry }: { status: Extract<ModelStatus, { state: 'error' }>; onRetry: () => Promise<void> }) {
@@ -60,13 +66,16 @@ function StartError({ status, onRetry }: { status: Extract<ModelStatus, { state:
 export function LoadingScreen({ status, onRetry }: { status: ModelStatus; onRetry: () => Promise<void> }) {
   const progress = status.state === 'loading' ? (status.progress ?? 0) : 1;
   const loading = status.state === 'loading';
-  const [hint, setHint] = useState(false);
+  // Такт раз в 4 секунды: чётный — этап загрузки, нечётный — очередная подсказка
+  const [tick, setTick] = useState(0);
   useEffect(() => {
     if (!loading) return;
-    const id = window.setInterval(() => setHint((h) => !h), 4000);
+    const id = window.setInterval(() => setTick((t) => t + 1), 4000);
     return () => window.clearInterval(id);
   }, [loading]);
-  const line = loading ? (hint ? LOADING_HINT : (status.message ?? 'Подождите немного…')) : 'Готово';
+  const stage = status.state === 'loading' ? (status.message ?? 'Подождите немного…') : 'Готово';
+  const line = loading && tick % 2 ? LOADING_HINTS[((tick - 1) / 2) % LOADING_HINTS.length] : stage;
+  const percent = Math.round(progress * 100);
   return (
     <div className="loading-screen">
       <div className="loading-logo">
@@ -82,8 +91,9 @@ export function LoadingScreen({ status, onRetry }: { status: ModelStatus; onRetr
             {line}
           </p>
           <div className="progress">
-            <div className="progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
+            <div className="progress-fill" style={{ width: `${percent}%` }} />
           </div>
+          <div className="loading-percent">{percent} %</div>
         </>
       )}
     </div>

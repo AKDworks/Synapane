@@ -4,9 +4,12 @@
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { ModelStatus } from '../src/api/types.ts';
+import { ggufContextLength } from './gguf.ts';
 
 export interface LlamaConfig {
   /** Путь к llama-server.exe */
@@ -73,6 +76,10 @@ export class Llama {
   private spawned = false;
   /** Во сколько раз память модели больше, чем в config.json (настройка «Память модели»). */
   scale = 1;
+  /** Этап загрузки по журналу llama-server: 0 запуск, 1 чтение с диска, 2 память, 3 зрение, 4 почти готово. */
+  private phase = 0;
+  /** Размер памяти пришлось уменьшить до предела модели — сохранить его в настройках. */
+  onScaleLimited?: (scale: number) => void;
   /** Сообщение для пользователя после перезапуска; показывается один раз. */
   notice?: string;
   /** Видеопамять до запуска модели и сколько модель заняла (МБ): разница «до» и «после». */
@@ -92,17 +99,32 @@ export class Llama {
     this.stateFile = stateFile;
   }
 
+  /** Порт этого запуска: обычно из настроек, но если его занял чужой сервер — ближайший свободный. */
+  private port = 0;
   get url() {
-    return `http://127.0.0.1:${this.cfg.port}`;
+    return `http://127.0.0.1:${this.port || this.cfg.port}`;
   }
 
-  private async health(): Promise<number> {
-    try {
-      const r = await fetch(this.url + '/health', { signal: AbortSignal.timeout(1500) });
-      return r.status;
-    } catch {
-      return 0;
-    }
+  /**
+   * Готова ли модель: 200 — да, 503 — грузится, 0 — на порту никого, -1 — отвечает не llama-server
+   * (например, сайт, который агент запустил на том же порту). Каждый раз новое соединение: иначе
+   * старое соединение с чужим сервером переиспользуется и модель «грузится» вечно.
+   */
+  private health(port = this.port || this.cfg.port): Promise<number> {
+    return new Promise((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/health', agent: false, timeout: 1500 }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (c: string) => (body += c.slice(0, 2000)));
+        res.on('end', () => {
+          if (res.statusCode === 200 && /"status"\s*:\s*"ok"/.test(body)) resolve(200);
+          else if (res.statusCode === 503 && /loading|error/i.test(body)) resolve(503);
+          else resolve(-1);
+        });
+      });
+      req.on('timeout', () => req.destroy());
+      req.on('error', () => resolve(0));
+    });
   }
 
   /** Сколько грузилась модель в прошлый раз — для полоски загрузки. */
@@ -116,14 +138,31 @@ export class Llama {
 
   async start() {
     this.startedAt = Date.now();
-    if ((await this.health()) === 200) {
+    this.port = this.cfg.port;
+    const first = await this.health();
+    if (first === 200) {
       // Модель уже работает — запускать вторую нельзя, видеокарта не потянет
       await this.markReady(false);
       return;
     }
+    if (first === -1) {
+      // Порт занят чужим сервером (часто — сайтом, который запустил агент): берём ближайший свободный
+      for (let p = this.cfg.port + 1; p <= this.cfg.port + 30; p++) {
+        if ((await this.health(p)) === 0) {
+          this.port = p;
+          break;
+        }
+      }
+    }
     if (!fs.existsSync(this.cfg.server)) return this.fail(`Не найден llama-server: ${this.cfg.server}`);
     if (!fs.existsSync(this.cfg.model)) return this.fail(`Не найден файл модели: ${this.cfg.model}`);
 
+    // Больше предела модели (из её файла) память не ставим: дальше модель путается
+    const max = ggufContextLength(this.cfg.model);
+    if (max && this.scale > 1 && this.cfg.contextSize * this.scale > max) {
+      while (this.scale > 1 && this.cfg.contextSize * this.scale > max) this.scale /= 2;
+      this.onScaleLimited?.(this.scale);
+    }
     const cwd = path.dirname(this.cfg.server);
     const ctx = this.cfg.contextSize * this.scale;
     const args = ['-m', this.cfg.model];
@@ -133,7 +172,7 @@ export class Llama {
       const rel = path.relative(cwd, this.cfg.lora.path);
       args.push('--lora-scaled', `${path.isAbsolute(rel) ? this.cfg.lora.path : rel}:${this.cfg.lora.scale}`);
     }
-    args.push('-c', String(ctx), '--host', '127.0.0.1', '--port', String(this.cfg.port), ...this.cfg.args);
+    args.push('-c', String(ctx), '--host', '127.0.0.1', '--port', String(this.port), ...this.cfg.args);
     // Память больше обычной — сжимаем её вдвое (8 бит вместо 16): почти без потери качества.
     // Для сжатой памяти нужен flash attention.
     if (this.scale > 1 && !this.cfg.args.some((a) => a.startsWith('--cache-type'))) {
@@ -147,9 +186,22 @@ export class Llama {
     log.write(`> ${this.cfg.server} ${args.join(' ')}\n\n`);
     this.spawned = true;
     this.child = spawn(this.cfg.server, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Пониженный приоритет: пока модель читается с диска, компьютер, музыка и игры не подтормаживают.
+    // Видеокарте это не мешает, ответы не замедляются.
+    try {
+      if (this.child.pid) os.setPriority(this.child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+    } catch {
+      // не получилось — работаем как есть
+    }
+    this.phase = 0;
     const onData = (b: Buffer) => {
       log.write(b);
-      this.tail.push(...b.toString('utf8').split(/\r?\n/).filter(Boolean));
+      const text = b.toString('utf8');
+      if (/load_model: loading model/.test(text)) this.phase = Math.max(this.phase, 1);
+      if (/threadpool init/.test(text)) this.phase = Math.max(this.phase, 2);
+      if (/load_hparams|clip_model_loader|mmproj/i.test(text) && this.phase >= 2) this.phase = Math.max(this.phase, 3);
+      if (/n_slots|model loaded/.test(text)) this.phase = 4;
+      this.tail.push(...text.split(/\r?\n/).filter(Boolean));
       this.tail = this.tail.slice(-20);
     };
     this.child.stdout!.on('data', onData);
@@ -170,10 +222,15 @@ export class Llama {
         return;
       }
       const elapsed = Date.now() - this.startedAt;
+      // Полоска: по времени прошлой загрузки, но не меньше пройденного этапа и не дальше следующего
+      const FLOOR = [0, 0.03, 0.85, 0.9, 0.96];
+      const CEIL = [0.05, 0.84, 0.89, 0.95, 0.99];
+      const MESSAGE = ['Запускаю llama-server…', 'Читаю модель с диска…', 'Готовлю память модели…', 'Подключаю зрение модели…', 'Почти готово…'];
+      const p = this.phase;
       this.status = {
         state: 'loading',
-        progress: Math.min(0.95, elapsed / expected),
-        message: h === 0 ? 'Запускаю llama-server…' : 'Загружаю модель в видеокарту…',
+        progress: Math.max(FLOOR[p], Math.min(CEIL[p], elapsed / expected)),
+        message: MESSAGE[p],
       };
       await new Promise((r) => setTimeout(r, 700));
     }
@@ -181,6 +238,7 @@ export class Llama {
 
   private async markReady(spawned: boolean) {
     let contextSize = this.cfg.contextSize;
+    const maxContextSize = ggufContextLength(this.cfg.model);
     let name = this.modelName;
     try {
       const props = await (await fetch(this.url + '/props')).json();
@@ -194,6 +252,7 @@ export class Llama {
       model: name || prettyModelName(this.cfg.model),
       contextSize,
       baseContextSize: this.cfg.contextSize,
+      ...(maxContextSize ? { maxContextSize } : {}),
       ...(this.notice ? { notice: this.notice } : {}),
     };
     if (spawned && this.gpuBefore !== undefined) {

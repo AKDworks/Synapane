@@ -1,8 +1,9 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as I from '../icons';
-import { DEFAULT_SETTINGS, REASONING_LEVELS, type Settings } from '../api';
+import { api, CONTEXT_SCALES, DEFAULT_SETTINGS, REASONING_LEVELS, type Settings } from '../api';
 import { Toggle, useSlidingThumb } from './Overlays';
 import { MODE_DESC, MODE_LABEL } from '../permissions';
+import { version } from '../../package.json';
 
 export type SettingsTab = 'general' | 'look' | 'model' | 'voice' | 'data' | 'about';
 type Tab = SettingsTab;
@@ -115,10 +116,12 @@ export function SettingsModal({
   chatCount,
   contextSize,
   baseContextSize,
+  maxContextSize,
   onChange,
   onExport,
   onDeleteAll,
   onRunSetup,
+  onOpenVoiceModels,
   onClose,
 }: {
   initialTab?: SettingsTab;
@@ -127,15 +130,26 @@ export function SettingsModal({
   contextSize: number;
   /** Обычный размер памяти из config.json — от него считаются ×2 и ×4. */
   baseContextSize: number;
+  /** Предел памяти модели: размеры больше — серые. */
+  maxContextSize?: number;
   onChange: (s: Settings) => void;
   /** Скачать все чаты одним файлом. */
   onExport: () => void;
   onDeleteAll: () => void;
   /** «Пройти настройку заново»: модель, llama-server, память. */
   onRunSetup: () => void;
+  /** Страница «Модели», раздел «Для голоса». */
+  onOpenVoiceModels: () => void;
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
+  // Имя выбранной модели для голоса (в настройках хранится только id)
+  const [voiceName, setVoiceName] = useState<string | null>(null);
+  useEffect(() => {
+    const id = settings.voice.model;
+    if (!id) return;
+    api.getVoiceModels().then((l) => setVoiceName(l.find((v) => v.id === id)?.name ?? null), () => {});
+  }, [settings.voice.model]);
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [search, setSearch] = useState('');
   const query = search.trim().toLowerCase();
@@ -249,7 +263,7 @@ export function SettingsModal({
               <Section title="Запуск">
                 <Row
                   label="Как открывать Synapane"
-                  desc="Своим окном или вкладкой в браузере. Со следующего запуска."
+                  desc="Отдельным окном или вкладкой браузера. Сработает при следующем запуске."
                 >
                   <Segmented
                     value={s.ui.openIn}
@@ -267,7 +281,7 @@ export function SettingsModal({
           {shown('look') && (
             <>
               <Section title="Оформление">
-                <Row label="Тема" desc="Светлая тема и «как в системе» появятся позже.">
+                <Row label="Тема" desc="Пока доступна только тёмная.">
                   <Segmented
                     value={s.ui.theme}
                     options={[
@@ -278,7 +292,7 @@ export function SettingsModal({
                     onChange={(v) => set('ui', { theme: v })}
                   />
                 </Row>
-                <Row label="Шрифт ответов" desc="Каким шрифтом модель «пишет» в чате.">
+                <Row label="Шрифт ответов" desc="Каким шрифтом показаны ответы модели.">
                   <Segmented
                     value={s.ui.chatFont}
                     options={[
@@ -349,7 +363,7 @@ export function SettingsModal({
                 </Row>
                 <Row
                   label="Креативность"
-                  desc="Меньше — ответы точнее и предсказуемее. Больше — разнообразнее, но чаще ошибки."
+                  desc="Чем ниже, тем ответы точнее и предсказуемее. Чем выше, тем разнообразнее, но и ошибок больше."
                   stacked
                 >
                   <div className="slider-row">
@@ -367,7 +381,7 @@ export function SettingsModal({
                     <span className="slider-value">{s.chat.temperature.toFixed(2)}</span>
                   </div>
                 </Row>
-                <Row label="Длина ответа" desc="Ответ обрежется, когда дойдёт до предела.">
+                <Row label="Длина ответа" desc="Длинный ответ остановится на этом пределе.">
                   <Segmented
                     value={s.chat.maxTokens}
                     options={[
@@ -390,28 +404,29 @@ export function SettingsModal({
                 </Row>
               </Section>
               <Section title="Запуск модели">
-                <Row label="Модель и llama-server" desc="Другая модель, программа для её запуска или размер памяти.">
+                <Row label="Модель и llama-server" desc="Сменить модель, программу запуска или размер памяти.">
                   <button className="btn" onClick={onRunSetup}>
                     Пройти настройку заново
                   </button>
                 </Row>
                 <Row
                   label="Память модели (контекст)"
-                  desc={`Сейчас ${contextSize.toLocaleString('ru-RU')} токенов. Больше — длиннее разговоры без сжатия, но модель отвечает медленнее и занимает больше видеопамяти. При смене модель перезапустится (около минуты). Если не влезет — Synapane сам вернёт обычный размер.`}
+                  desc={`Сейчас ${contextSize.toLocaleString('ru-RU')} токенов. Чем больше память, тем длиннее разговор без сжатия и тем больше нужно видеопамяти. Размеры сверх предела модели недоступны. После смены модель перезапустится, а если не поместится в видеокарту, Synapane вернёт обычный размер.`}
                   stacked
                 >
                   <Segmented
                     value={s.model.contextScale}
-                    options={([1, 2, 4] as const).map((n) => ({
+                    options={CONTEXT_SCALES.map((n) => ({
                       value: n,
-                      label: `${Math.round((baseContextSize * n) / 1024)} тыс.${n === 1 ? ' · обычно' : n === 2 ? ' · медленнее' : ' · ещё медленнее'}`,
+                      label: `${Math.round((baseContextSize * n) / 1024)} тыс.`,
+                      disabled: !!maxContextSize && n > 1 && baseContextSize * n > maxContextSize,
                     }))}
                     onChange={(v) => set('model', { contextScale: v })}
                   />
                 </Row>
                 <Row
                   label="Сжимать разговор само"
-                  desc="Когда память почти заполнена, модель кратко перескажет начало разговора и продолжит с пересказом — как у Claude. Сжать вручную: кружок памяти под полем ввода → «Сжать контекст» или команда /compact."
+                  desc="Когда память почти заполнена, модель кратко перескажет начало разговора и продолжит с этим пересказом. Сжать вручную можно в кружке памяти под полем ввода или командой /compact."
                 >
                   <Toggle checked={s.chat.autoCompact} onChange={(v) => set('chat', { autoCompact: v })} />
                 </Row>
@@ -426,24 +441,17 @@ export function SettingsModal({
           {shown('voice') && (
             <Section title="Голосовой ввод">
               <Row
-                label="Включить"
-                desc="Распознавание речи прямо на компьютере (whisper.cpp). Когда выключено — не запускается, не тратит ресурсы, кнопки микрофона нет."
-                soon
+                label="Модель распознавания"
+                desc={
+                  s.voice.model
+                    ? `${voiceName ?? s.voice.model}. Работает на процессоре и не занимает видеопамять.`
+                    : 'Пока не скачана. Микрофон в поле ввода предложит скачать GigaAM v4.'
+                }
               >
-                <Toggle checked={false} onChange={() => {}} />
+                <button className="btn" onClick={onOpenVoiceModels}>
+                  {s.voice.model ? 'Сменить модель' : 'Выбрать модель'}
+                </button>
               </Row>
-              <Row label="Язык речи" soon>
-                <Segmented
-                  value={s.voice.language}
-                  disabled
-                  options={[
-                    { value: 'ru', label: 'Русский' },
-                    { value: 'auto', label: 'Определять сам' },
-                  ]}
-                  onChange={(v) => set('voice', { language: v })}
-                />
-              </Row>
-              <Row label="Качество распознавания" desc="Точнее — медленнее и больше нагружает процессор." soon />
             </Section>
           )}
 
@@ -452,7 +460,7 @@ export function SettingsModal({
               <Section title="Хранение">
                 <Row
                   label="Где лежат чаты"
-                  desc="Всё хранится только на этом компьютере, в папке data рядом с программой. Кнопка «открыть папку» появится позже."
+                  desc="Только на этом компьютере, в папке data рядом с программой. В интернет ничего не уходит."
                   soon
                 />
               </Section>
@@ -494,7 +502,7 @@ export function SettingsModal({
                 <div className="set-facts">
                   <div>
                     <span>Версия</span>
-                    <span>0.1</span>
+                    <span>{version}</span>
                   </div>
                   <div>
                     <span>Движок</span>

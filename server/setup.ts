@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SetupModel } from '../src/api/types.ts';
+import { ggufContextLength } from './gguf.ts';
 import { prettyModelName } from './llama.ts';
 
 const exists = (p: string | undefined | null): p is string => !!p && fs.existsSync(p) && fs.statSync(p).isFile();
@@ -90,7 +91,8 @@ export function modelsIn(dir: string): SetupModel[] {
       .filter((n) => /\.gguf$/i.test(n) && !/mmproj/i.test(n) && !/-0000[2-9]-of-\d+\.gguf$/i.test(n))
       .map((n) => {
         const p = path.join(dir, n);
-        return { path: p, name: prettyModelName(n), sizeMb: Math.round(fs.statSync(p).size / 1048576) };
+        const maxContext = ggufContextLength(p);
+        return { path: p, name: prettyModelName(n), sizeMb: Math.round(fs.statSync(p).size / 1048576), ...(maxContext ? { maxContext } : {}) };
       })
       .filter((m) => m.sizeMb > 50) // LoRA и прочие мелкие файлы — не модели
       .sort((a, b) => a.name.localeCompare(b.name));

@@ -4,8 +4,15 @@
  */
 import type { ApiMessage, ApiTool, StoredMessage, ToolRun } from './api/types';
 
-/** Сколько раз подряд модель может вызвать инструменты в одном ответе. */
-export const MAX_AGENT_STEPS = 30;
+/**
+ * Запасной предел шагов в одном ответе. Обычно работу останавливает не он, а защита от зацикливания:
+ * одно и то же действие без изменений между ними или ошибки подряд.
+ */
+export const MAX_AGENT_STEPS = 300;
+/** Сколько раз подряд одинаковое действие (без изменений файлов между ними) — и стоп. На 2-м модель предупреждаем. */
+export const LOOP_REPEATS = 3;
+/** Сколько ошибок инструментов подряд — и стоп. */
+export const MAX_ERRORS_IN_ROW = 8;
 
 /** Инструменты, после которых меняются файлы, — их пользователь может подтверждать. */
 /** Меняют файлы — спрашиваем «Записать?» (настройка «Спрашивать перед записью файлов»); их можно откатить. */
@@ -13,7 +20,7 @@ export const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'delete_file', 'm
 /** Команды терминала — спрашиваем «Выполнить?» (настройка «Спрашивать перед командами»). */
 export const COMMAND_TOOLS = new Set(['run_command']);
 
-const str = (description: string) => ({ type: 'string', description });
+const str = (description?: string) => (description ? { type: 'string', description } : { type: 'string' });
 
 /** Описания коротко: каждое слово съедает контекст (всего ~16 тыс. токенов). */
 const rowsArr = (description: string) => ({ type: 'array', description, items: { type: 'array', items: { type: 'string' } } });
@@ -24,23 +31,23 @@ export const DOC_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'make_presentation',
-      description: 'Сделать презентацию PowerPoint (.pptx). Первый слайд — титульный из title и subtitle.',
+      description: 'Презентация PowerPoint (.pptx); первый слайд — титульный (title, subtitle).',
       parameters: {
         type: 'object',
         properties: {
-          path: str('Имя файла, например Фотосинтез.pptx'),
-          title: str('Название презентации'),
-          subtitle: str('Подзаголовок: кто, для чего'),
+          path: str('Имя файла .pptx'),
+          title: str(),
+          subtitle: str(),
           theme: { type: 'string', enum: ['light', 'dark'] },
           slides: {
             type: 'array',
             items: {
               type: 'object',
               properties: {
-                title: str('Заголовок слайда'),
+                title: str(),
                 bullets: { type: 'array', items: { type: 'string' }, description: '3–6 коротких пунктов' },
-                text: str('Абзац текста (необязательно)'),
-                table: rowsArr('Таблица (необязательно): первая строка — заголовки'),
+                text: str(),
+                table: rowsArr('Первая строка — заголовки'),
               },
               required: ['title'],
             },
@@ -54,23 +61,23 @@ export const DOC_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'make_document',
-      description: 'Сделать документ: Word (.docx) или PDF — реферат, доклад, эссе, отчёт, лабораторная.',
+      description: 'Документ Word (.docx) или PDF: реферат, доклад, отчёт.',
       parameters: {
         type: 'object',
         properties: {
-          path: str('Имя файла, например Реферат.docx'),
+          path: str('Имя файла'),
           format: { type: 'string', enum: ['docx', 'pdf'] },
-          title: str('Заголовок документа'),
+          title: str(),
           blocks: {
             type: 'array',
             items: {
               type: 'object',
               properties: {
                 type: { type: 'string', enum: ['heading', 'paragraph', 'bullets', 'numbered', 'table', 'pagebreak'] },
-                text: str('Текст заголовка или абзаца'),
-                level: { type: 'number', description: 'Уровень заголовка 1–3' },
-                items: { type: 'array', items: { type: 'string' }, description: 'Пункты списка' },
-                rows: rowsArr('Строки таблицы, первая — заголовки'),
+                text: str(),
+                level: { type: 'number', description: '1–3' },
+                items: { type: 'array', items: { type: 'string' } },
+                rows: rowsArr('Первая строка — заголовки'),
               },
               required: ['type'],
             },
@@ -84,14 +91,14 @@ export const DOC_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'make_spreadsheet',
-      description: 'Сделать таблицу Excel (.xlsx). Первая строка листа — заголовки. Формулы — строкой с =, например =SUM(B2:B9).',
+      description: 'Таблица Excel (.xlsx). Первая строка листа — заголовки, формулы — строкой с =, например =SUM(B2:B9).',
       parameters: {
         type: 'object',
         properties: {
-          path: str('Имя файла, например Бюджет.xlsx'),
+          path: str('Имя файла .xlsx'),
           sheets: {
             type: 'array',
-            items: { type: 'object', properties: { name: str('Имя листа'), rows: rowsArr('Строки листа') }, required: ['rows'] },
+            items: { type: 'object', properties: { name: str(), rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } } }, required: ['rows'] },
           },
         },
         required: ['sheets'],
@@ -106,18 +113,18 @@ export const AGENT_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'list_files',
-      description: 'Список файлов и папок в рабочей папке (вглубь до 4 уровней).',
-      parameters: { type: 'object', properties: { path: str('Подпапка; по умолчанию вся рабочая папка') } },
+      description: 'Файлы и папки (до 4 уровней вглубь).',
+      parameters: { type: 'object', properties: { path: str('Подпапка; без неё — вся папка') } },
     },
   },
   {
     type: 'function',
     function: {
       name: 'read_file',
-      description: 'Прочитать текстовый файл. Длинный файл отдаётся частями: offset и limit — в строках.',
+      description: 'Прочитать файл; длинный — частями (offset, limit в строках).',
       parameters: {
         type: 'object',
-        properties: { path: str('Путь к файлу'), offset: { type: 'integer' }, limit: { type: 'integer' } },
+        properties: { path: str(), offset: { type: 'integer' }, limit: { type: 'integer' } },
         required: ['path'],
       },
     },
@@ -126,10 +133,10 @@ export const AGENT_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: 'Создать файл или перезаписать его целиком. Нужные папки создаются сами.',
+      description: 'Создать или перезаписать файл целиком (папки создаются сами).',
       parameters: {
         type: 'object',
-        properties: { path: str('Путь к файлу, например index.html или css/style.css'), content: str('Полный текст файла') },
+        properties: { path: str(), content: str() },
         required: ['path', 'content'],
       },
     },
@@ -138,14 +145,14 @@ export const AGENT_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: 'Заменить кусок текста в файле. old_text должен дословно и один раз встречаться в файле.',
+      description: 'Заменить кусок файла: old_text дословно, с отступами, встречается один раз.',
       parameters: {
         type: 'object',
         properties: {
-          path: str('Путь к файлу'),
-          old_text: str('Точный кусок из файла, с отступами'),
-          new_text: str('Чем заменить'),
-          replace_all: { type: 'boolean', description: 'Заменить все совпадения' },
+          path: str(),
+          old_text: str(),
+          new_text: str(),
+          replace_all: { type: 'boolean' },
         },
         required: ['path', 'old_text', 'new_text'],
       },
@@ -156,7 +163,7 @@ export const AGENT_TOOLS: ApiTool[] = [
     function: {
       name: 'delete_file',
       description: 'Удалить файл.',
-      parameters: { type: 'object', properties: { path: str('Путь к файлу') }, required: ['path'] },
+      parameters: { type: 'object', properties: { path: str() }, required: ['path'] },
     },
   },
   {
@@ -164,7 +171,7 @@ export const AGENT_TOOLS: ApiTool[] = [
     function: {
       name: 'move_file',
       description: 'Переименовать или перенести файл или папку.',
-      parameters: { type: 'object', properties: { from: str('Откуда'), to: str('Куда (новый путь)') }, required: ['from', 'to'] },
+      parameters: { type: 'object', properties: { from: str(), to: str() }, required: ['from', 'to'] },
     },
   },
   {
@@ -172,17 +179,14 @@ export const AGENT_TOOLS: ApiTool[] = [
     function: {
       name: 'run_command',
       description:
-        'Выполнить команду PowerShell в рабочей папке: npm, npx, node, python, pip, git и др. Есть интернет (npm install работает). Вопросы команды не задают — передавай все ответы флагами.',
+        'Команда PowerShell в рабочей папке (npm, node, python, git…), интернет есть. Отвечать на вопросы команды некому — все ответы флагами.',
       parameters: {
         type: 'object',
         properties: {
-          command: str('Команда, например: npm install'),
-          cwd: str('Подпапка, где выполнить (необязательно), например my-app'),
-          background: {
-            type: 'boolean',
-            description: 'true — для того, что работает постоянно (npm run dev, сервер): запустить в фоне и вернуть адрес',
-          },
-          timeout: { type: 'number', description: 'Сколько секунд ждать (по умолчанию 120, максимум 600)' },
+          command: str(),
+          cwd: str('Подпапка'),
+          background: { type: 'boolean', description: 'Для npm run dev и серверов: в фоне, вернёт адрес' },
+          timeout: { type: 'number', description: 'Секунд, по умолчанию 120, до 600' },
         },
         required: ['command'],
       },
@@ -192,8 +196,8 @@ export const AGENT_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'read_output',
-      description: 'Новый вывод фоновой команды (ошибки dev-сервера и т.п.).',
-      parameters: { type: 'object', properties: { id: str('id фоновой команды, например bg1') }, required: ['id'] },
+      description: 'Новый вывод фоновой команды.',
+      parameters: { type: 'object', properties: { id: str('Например bg1') }, required: ['id'] },
     },
   },
   {
@@ -201,10 +205,13 @@ export const AGENT_TOOLS: ApiTool[] = [
     function: {
       name: 'stop_command',
       description: 'Остановить фоновую команду.',
-      parameters: { type: 'object', properties: { id: str('id фоновой команды') }, required: ['id'] },
+      parameters: { type: 'object', properties: { id: str() }, required: ['id'] },
     },
   },
 ];
+
+/** Агент без документов: их описания длинные, подключаем, только когда о документах речь. */
+export const CODE_TOOLS: ApiTool[] = AGENT_TOOLS.filter((t) => !DOC_TOOLS.includes(t));
 
 /** Аргументы вызова; кривой JSON — пустой объект. */
 export function parseArgs(raw: string): Record<string, unknown> {
@@ -335,7 +342,11 @@ export function describeRun(r: ToolRun): { title: string; meta?: string } {
     return { title: `${r.name}…` };
   }
   if (kind === 'list') return { title: 'Посмотрел файлы' + where, meta: i.entries !== undefined ? plural(i.entries, 'запись', 'записи', 'записей') : undefined };
-  if (kind === 'read') return { title: `Прочитал ${file}`, meta: i.lines !== undefined ? lines(i.lines) : undefined };
+  if (kind === 'read')
+    return {
+      title: `Прочитал ${file}`,
+      meta: i.from !== undefined && i.to !== undefined && i.lines !== undefined ? `строки ${i.from}–${i.to} из ${i.lines}` : i.lines !== undefined ? lines(i.lines) : undefined,
+    };
   if (kind === 'write') return { title: `${i.created === false ? 'Перезаписал' : 'Создал'} ${file}`, meta: i.lines !== undefined ? lines(i.lines) : undefined };
   if (kind === 'edit') return { title: `Изменил ${file}`, meta: i.replaced ? plural(i.replaced, 'замена', 'замены', 'замен') : undefined };
   return { title: r.name };
@@ -353,7 +364,8 @@ function outputFor(r: ToolRun): string {
  * В прошлых ответах (compact) прячем содержимое записанных и прочитанных файлов — оно устарело
  * и съедает контекст; модель при надобности перечитает файл.
  */
-export function agentApiMessages(m: StoredMessage, compactAll: boolean | number): ApiMessage[] {
+/** hard — памяти совсем мало: старые шаги одной строкой (что сделал и чем кончилось). */
+export function agentApiMessages(m: StoredMessage, compactAll: boolean | number, hard = false): ApiMessage[] {
   const out: ApiMessage[] = [];
   const steps = m.steps ?? [];
   // Число — «сжать всё, кроме последних N шагов» (память кончается посреди долгого ответа агента)
@@ -362,11 +374,15 @@ export function agentApiMessages(m: StoredMessage, compactAll: boolean | number)
     const compact = i < steps.length - keep;
     out.push({
       role: 'assistant',
-      content: s.content,
+      content: compact && hard && s.content.length > 200 ? s.content.slice(0, 200) + '…' : s.content,
       tool_calls: s.calls.map((c) => {
         const a = parseArgs(c.arguments);
         if (compact && c.name === 'write_file' && typeof a.content === 'string')
           a.content = `(${lines(a.content.split('\n').length)} — текст скрыт, перечитай файл, если нужно)`;
+        if (compact && c.name === 'edit_file') {
+          if (typeof a.old_text === 'string') a.old_text = '(скрыто)';
+          if (typeof a.new_text === 'string') a.new_text = '(скрыто — перечитай файл, если нужно)';
+        }
         return { id: c.id, type: 'function' as const, function: { name: c.name, arguments: JSON.stringify(a) } };
       }),
     });
@@ -377,8 +393,12 @@ export function agentApiMessages(m: StoredMessage, compactAll: boolean | number)
       // Старый вывод команд: хватит конца (там итог или ошибка)
       if (compact && (c.name === 'run_command' || c.name === 'read_output') && content.length > 800)
         content = '…' + content.slice(-800);
+      // Совсем мало памяти — от старых результатов остаётся первая строка
+      if (compact && hard && content.length > 200) content = content.split('\n')[0].slice(0, 200) + ' (подробности скрыты)';
       out.push({ role: 'tool', tool_call_id: c.id, content });
     }
+    // Пользователь дописал по ходу работы — модель видит это сразу после результатов шага
+    if (s.note) out.push({ role: 'user', content: s.note });
   }
   if (m.content || !m.steps?.length) out.push({ role: 'assistant', content: m.content });
   return out;
@@ -388,7 +408,7 @@ export function agentApiMessages(m: StoredMessage, compactAll: boolean | number)
 export function agentChars(m: StoredMessage): number {
   let n = 0;
   for (const s of m.steps ?? []) {
-    n += s.content.length + 8;
+    n += s.content.length + 8 + (s.note?.length ?? 0);
     for (const c of s.calls) n += c.arguments.length + (c.output?.length ?? 0) + 40;
   }
   return n;

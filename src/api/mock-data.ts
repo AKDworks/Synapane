@@ -612,6 +612,33 @@ export const SEED_CHATS: StoredChat[] = [
           ],
         },
       ),
+      user('m3', 'Сделай шапку темнее, а кнопку «Смотреть меню» плавной при наведении', now - 30 * M),
+      assistant(
+        'm4',
+        'Готово: шапка стала темнее, кнопка плавно светлеет при наведении, а меню прокручивается к нужному разделу без рывка.',
+        'Нужно поправить градиент шапки, добавить transition кнопке и плавную прокрутку.',
+        now - 29 * M,
+        {
+          steps: [
+            {
+              content: 'Посмотрю текущие стили и разметку.',
+              calls: [
+                call('d1', 'read_file', { path: 'style.css' }, { lines: 540, from: 1, to: 300 }, 'style.css — строки 1–300 из 540'),
+                call('d2', 'read_file', { path: 'style.css', offset: 301 }, { lines: 540, from: 301, to: 540 }, 'style.css — строки 301–540 из 540'),
+                call('d3', 'read_file', { path: 'script.js' }, { lines: 160 }, 'script.js (160 строк)'),
+              ],
+            },
+            {
+              content: '',
+              calls: [
+                call('d4', 'edit_file', { path: 'style.css', old_text: 'var(--bean) 70%', new_text: '#1c130d 70%' }, { replaced: 1 }, 'Изменил style.css'),
+                call('d5', 'edit_file', { path: 'script.js', old_text: "behavior: 'auto'", new_text: "behavior: 'smooth'" }, { replaced: 1 }, 'Изменил script.js'),
+                call('d6', 'edit_file', { path: 'style.css', old_text: '.cta {', new_text: '.cta {\n  transition: background .2s;' }, { replaced: 1 }, 'Изменил style.css'),
+              ],
+            },
+          ],
+        },
+      ),
     ],
   },
   {

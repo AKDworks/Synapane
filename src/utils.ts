@@ -65,10 +65,11 @@ export function groupChats(chats: ChatSummary[]): { label: string; items: ChatSu
  * currentId — ответ, который сейчас пишется: у него шаги агента уходят полностью, у прошлых — сжато.
  */
 /** keepRecent — у текущего ответа прятать тексты всех шагов, кроме последних N (когда кончается память). */
-export function toApiMessages(messages: StoredMessage[], currentId?: string, keepRecent?: number): ApiMessage[] {
+/** hard — памяти совсем мало: у текущего ответа старые шаги одной строкой. */
+export function toApiMessages(messages: StoredMessage[], currentId?: string, keepRecent?: number, hard = false): ApiMessage[] {
   return messages.flatMap((m): ApiMessage | ApiMessage[] => {
     if (m.role === 'assistant' && m.steps?.length)
-      return agentApiMessages(m, m.id !== currentId ? true : (keepRecent ?? false));
+      return m.id !== currentId ? agentApiMessages(m, true) : agentApiMessages(m, keepRecent ?? false, hard);
     const text = m.role === 'user' ? withFiles(m.content, m.files) : m.content;
     if (m.role === 'user' && m.images?.length) {
       return {

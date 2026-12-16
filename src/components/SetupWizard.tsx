@@ -4,13 +4,13 @@
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as I from '../icons';
-import { api, type DownloadState, type SetupInfo, type SetupModel } from '../api';
+import { api, CONTEXT_SCALES, type ContextScale, type DownloadState, type SetupInfo, type SetupModel, type VoiceModel } from '../api';
 import { Logo } from './Logo';
 import { ModelLogo, familyOf } from './ModelLogo';
 
-type Step = 'open' | 'server' | 'model' | 'memory' | 'name';
-const STEPS: Step[] = ['open', 'server', 'model', 'memory', 'name'];
-type Scale = 1 | 2 | 4;
+type Step = 'open' | 'server' | 'model' | 'memory' | 'voice' | 'name';
+const STEPS: Step[] = ['open', 'server', 'model', 'memory', 'voice', 'name'];
+type Scale = ContextScale;
 
 export const gb = (mb: number) => (mb / 1024).toFixed(1).replace('.', ',');
 
@@ -45,6 +45,7 @@ function Choice({
   desc,
   badge,
   active,
+  disabled,
   onClick,
 }: {
   icon?: ReactNode;
@@ -52,10 +53,11 @@ function Choice({
   desc?: ReactNode;
   badge?: ReactNode;
   active: boolean;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
-    <button className={'setup-choice' + (active ? ' active' : '')} role="radio" aria-checked={active} onClick={onClick}>
+    <button className={'setup-choice' + (active ? ' active' : '')} role="radio" aria-checked={active} disabled={disabled} onClick={onClick}>
       {icon && <span className="setup-choice-icon">{icon}</span>}
       <span className="setup-choice-text">
         <span className="setup-choice-title">
@@ -70,6 +72,23 @@ function Choice({
 }
 
 /** Строка «скачать»: название, размер или полоска загрузки, кнопка «Скачать / Стоп / Продолжить». */
+/** Описание модели для голоса: сверху чем хороша, снизу автор, размер и языки метками. */
+export function VoiceDesc({ v }: { v: VoiceModel }) {
+  return (
+    <>
+      <span className="model-desc">{v.desc}</span>
+      <span className="model-meta">
+        {v.author} · {v.sizeMb} МБ
+        {v.langs.split(/,\s*/).map((l) => (
+          <span key={l} className="model-tag">
+            {l.charAt(0).toUpperCase() + l.slice(1)}
+          </span>
+        ))}
+      </span>
+    </>
+  );
+}
+
 export function DownloadRow({
   title,
   desc,
@@ -102,7 +121,8 @@ export function DownloadRow({
               <span style={{ width: `${pct}%` }} />
             </span>
             <span className="setup-choice-desc">
-              {gb(job.doneMb)} из {gb(job.totalMb)} ГБ{running ? '' : ' · остановлено'}
+              {job.totalMb < 1024 ? `${Math.round(job.doneMb)} из ${Math.round(job.totalMb)} МБ` : `${gb(job.doneMb)} из ${gb(job.totalMb)} ГБ`}
+              {running ? '' : ' · остановлено'}
             </span>
           </>
         ) : (
@@ -170,13 +190,16 @@ export function useDownloads(initial: DownloadState[] | undefined, onDone: (d: D
 export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel?: () => void }) {
   const [info, setInfo] = useState<SetupInfo | null>(null);
   const [step, setStep] = useState<Step>('open');
-  const [openIn, setOpenIn] = useState<'app' | 'browser'>('app');
+  const [openIn, setOpenIn] = useState<'app' | 'browser'>('browser');
   const [server, setServer] = useState<string | null>(null);
   const [models, setModels] = useState<SetupModel[]>([]);
   const [model, setModel] = useState<string | null>(null);
   const [scale, setScale] = useState<Scale>(1);
   const [scaleTouched, setScaleTouched] = useState(false);
   const [name, setName] = useState('');
+  // Модель для голоса — необязательно, шаг можно пропустить
+  const [voices, setVoices] = useState<VoiceModel[]>([]);
+  const [voice, setVoice] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -194,11 +217,22 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
       },
       (e) => setError((e as Error).message),
     );
+    api.getVoiceModels().then(
+      (l) => {
+        setVoices(l);
+        setVoice((v) => v ?? l.find((x) => x.path)?.id ?? null);
+      },
+      () => {},
+    );
   }, []);
 
   // Скачалось: llama-server — сразу выбран; модель — в список и выбрана, если ещё ничего не выбрано
   const { jobs, start: startDownload, stop: stopDownload, error: dlError } = useDownloads(info?.downloads, (d) => {
     if (d.id === 'server') return setServer(d.path);
+    if (voices.some((v) => v.id === d.id)) {
+      setVoices((l) => l.map((v) => (v.id === d.id ? { ...v, path: d.path } : v)));
+      return setVoice((cur) => cur ?? d.id);
+    }
     const c = info?.catalog.find((x) => x.id === d.id);
     setModels((ms) => (ms.some((m) => m.path.toLowerCase() === d.path.toLowerCase()) ? ms : [...ms, { path: d.path, name: c?.name ?? d.id, sizeMb: c?.sizeMb ?? d.totalMb }]));
     setModel((cur) => cur ?? d.path);
@@ -213,6 +247,16 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
   useEffect(() => {
     if (!scaleTouched && info) setScale(recommended);
   }, [recommended, scaleTouched, info]);
+  // Выбрали модель с меньшим пределом памяти — уменьшаем выбранный размер до него
+  const maxContext = current?.maxContext;
+  useEffect(() => {
+    if (!info || !maxContext) return;
+    setScale((s) => {
+      let n = s;
+      while (n > 1 && info.baseContextSize * n > maxContext) n = (n / 2) as Scale;
+      return n;
+    });
+  }, [maxContext, info]);
 
   const index = STEPS.indexOf(step);
   const canNext = step === 'server' ? !!server : step === 'model' ? !!model : true;
@@ -242,7 +286,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
     setSaving(true);
     setError('');
     try {
-      await api.finishSetup({ openIn, server, model, contextScale: scale, name });
+      await api.finishSetup({ openIn, server, model, contextScale: scale, name, ...(voice ? { voice } : {}) });
       onDone();
     } catch (e) {
       setError((e as Error).message);
@@ -274,18 +318,19 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                 <h1>Как открывать Synapane</h1>
                 <div className="setup-choices" role="radiogroup">
                   <Choice
+                    icon={<I.OpenBrowser size={20} />}
+                    title="В браузере"
+                    desc="Вкладка в вашем браузере"
+                    badge={<span className="setup-badge">По умолчанию</span>}
+                    active={openIn === 'browser'}
+                    onClick={() => setOpenIn('browser')}
+                  />
+                  <Choice
                     icon={<I.OpenApp size={20} />}
                     title="Приложение"
                     desc="Своё окно, как у обычной программы"
                     active={openIn === 'app'}
                     onClick={() => setOpenIn('app')}
-                  />
-                  <Choice
-                    icon={<I.OpenBrowser size={20} />}
-                    title="В браузере"
-                    desc="Вкладка в браузере по умолчанию"
-                    active={openIn === 'browser'}
-                    onClick={() => setOpenIn('browser')}
                   />
                 </div>
               </>
@@ -358,8 +403,11 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                           link={c.link}
                           desc={
                             <>
-                              {gb(c.sizeMb)} ГБ · {c.desc}
-                              <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
+                              <span className="model-desc">{c.desc}</span>
+                              <span className="model-meta">
+                                {gb(c.sizeMb)} ГБ
+                                <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
+                              </span>
                             </>
                           }
                           job={jobs[c.id]}
@@ -387,11 +435,24 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                     : 'Видеокарту NVIDIA не нашёл — советую обычный размер.'}
                 </p>
                 <div className="setup-choices" role="radiogroup">
-                  {([1, 2, 4] as const).map((n) => (
+                  {CONTEXT_SCALES.map((n) => (
                     <Choice
                       key={n}
                       title={`${Math.round((info.baseContextSize * n) / 1024)} тыс. токенов`}
-                      desc={n === 1 ? 'Обычно, быстрее всего' : n === 2 ? 'Длиннее разговоры, медленнее' : 'Самые длинные разговоры, ещё медленнее'}
+                      desc={
+                        n === 1
+                          ? 'Обычно, быстрее всего'
+                          : n === 2
+                            ? 'Длиннее разговоры'
+                            : n === 4
+                              ? 'Длинные разговоры и работа агента'
+                              : n === 8
+                                ? 'Большие проекты, нужно больше видеопамяти'
+                                : n === 16
+                                  ? 'Очень большие проекты'
+                                  : 'Максимум для самых больших проектов'
+                      }
+                      disabled={!!current?.maxContext && n > 1 && info.baseContextSize * n > current.maxContext}
                       badge={n === recommended && <span className="setup-badge">Советуем</span>}
                       active={scale === n}
                       onClick={() => {
@@ -400,6 +461,41 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                       }}
                     />
                   ))}
+                </div>
+              </>
+            )}
+
+            {step === 'voice' && (
+              <>
+                <h1>Модель для голоса</h1>
+                <p className="setup-lead">Для голосового ввода. Работает на процессоре, видеопамять не занимает.</p>
+                <div className="setup-choices setup-models">
+                  {voices.map((v) =>
+                    v.path ? (
+                      <Choice
+                        key={v.id}
+                        icon={<ModelLogo family={v.family} />}
+                        title={v.name}
+                        desc={<VoiceDesc v={v} />}
+                        active={voice === v.id}
+                        onClick={() => setVoice(voice === v.id ? null : v.id)}
+                      />
+                    ) : (
+                      <DownloadRow
+                        key={v.id}
+                        title={v.name}
+                        icon={<ModelLogo family={v.family} />}
+                        link={v.link}
+                        desc={<VoiceDesc v={v} />}
+                        job={jobs[v.id]}
+                        onStart={() => {
+                          startDownload(v.id);
+                          setVoice(v.id);
+                        }}
+                        onStop={() => stopDownload(v.id)}
+                      />
+                    ),
+                  )}
                 </div>
               </>
             )}
@@ -435,7 +531,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
           </div>
           <div className="setup-next">
             <button className="btn primary" disabled={!info || !canNext || saving} onClick={next}>
-              {step === 'name' ? (saving ? 'Запускаю…' : 'Готово') : 'Дальше'}
+              {step === 'name' ? (saving ? 'Запускаю…' : 'Готово') : step === 'voice' && !voice ? 'Пропустить' : 'Дальше'}
               {step !== 'name' && <I.Forward size={15} />}
             </button>
           </div>

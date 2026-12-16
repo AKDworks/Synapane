@@ -8,7 +8,7 @@
     "mmproj": "",
     "lora": null,
     "contextSize": 8192,
-    "port": 8080,
+    "port": 39281,
     "args": ["-ngl", "99", "--jinja"]
   }
 }

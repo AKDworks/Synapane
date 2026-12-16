@@ -130,7 +130,8 @@ function ToolRow({ run }: { run: ToolRun }) {
         <RunIcon run={run} />
       </span>
       <span className={'tool-title' + (run.status === 'running' ? ' shimmer' : '')}>{title}</span>
-      {meta && <span className="tool-meta">{meta}</span>}
+      {/* Адрес сайта показываем в самой плашке «Открыть» — здесь не повторяем */}
+      {meta && !preview?.url && <span className="tool-meta">{meta}</span>}
       {expandable ? <I.Chevron size={15} className="tool-chevron" /> : <span className="tool-chevron-space" />}
     </button>
   );
@@ -154,17 +155,19 @@ function ToolRow({ run }: { run: ToolRun }) {
         <div className="tool-row-wrap">
           {row}
           {preview && (
-            <button className="btn small tool-open" onClick={open_}>
-              <I.Eye size={13} />
-              Открыть
+            // Плашка: сайт — с адресом, страница — «Открыть»; стрелка — откроется в панели справа
+            <button className="open-chip" aria-label="Открыть в панели" onClick={open_}>
+              <I.Globe size={14} className="open-chip-icon" />
+              <span className="open-chip-label">{preview.url ? preview.title.replace(/\/$/, '') : 'Открыть'}</span>
+              <I.Forward size={12} className="open-chip-go" />
             </button>
           )}
           {/* Документ: открыть в Word/PowerPoint/Excel или показать файл в папке */}
           {run.status === 'done' && run.info?.file && run.info.folder && (
             <>
-              <button className="btn small tool-open" onClick={() => openDoc(run)}>
-                <I.Eye size={13} />
-                Открыть
+              <button className="open-chip" onClick={() => openDoc(run)}>
+                <I.External size={14} className="open-chip-icon" />
+                <span className="open-chip-label">Открыть</span>
               </button>
               <button className="icon-btn small tool-open" aria-label="Показать в папке" onClick={() => openFile(run.info!.folder!, run.info!.file!, true)}>
                 <I.Folder size={15} />
@@ -256,21 +259,96 @@ function EditGroupRow({ runs }: { runs: ToolRun[] }) {
   );
 }
 
-type Item = { run: ToolRun } | { group: ToolRun[] };
+const VERBS: Record<string, [done: string, busy: string]> = {
+  write_file: ['Создал', 'Создаю'],
+  edit_file: ['Изменил', 'Изменяю'],
+  read_file: ['Прочитал', 'Читаю'],
+};
+const fileName = (r: ToolRun) => (runPath(r) || 'файл').split(/[\\/]/).pop()!;
 
-/** Подряд идущие правки одного файла склеиваем в одну строку. */
-function groupRuns(runs: ToolRun[]): Item[] {
-  const out: Item[] = [];
+/**
+ * Несколько файловых действий подряд — одна строка: «Создал 8 файлов, изменил 1 · accounts.ts, …»,
+ * «Прочитал style.css · 2 части». По клику — те же подробные строки.
+ */
+function BatchRow({ runs }: { runs: ToolRun[] }) {
+  const [open, setOpen] = useState(false);
+  const busy = runs.some((r) => r.status === 'running' || r.status === 'queued');
+  const errors = runs.filter((r) => r.status === 'error').length;
+  // Сколько разных файлов у каждого действия — в порядке появления
+  const kinds = new Map<string, Set<string>>();
   for (const r of runs) {
-    const last = out[out.length - 1];
-    const groupable = r.name === 'edit_file' && r.status !== 'pending';
-    const prev = last && ('group' in last ? last.group[last.group.length - 1] : last.run);
-    if (groupable && prev && prev.name === 'edit_file' && prev.status !== 'pending' && runPath(prev) === runPath(r)) {
-      if ('group' in last) last.group.push(r);
-      else out[out.length - 1] = { group: [prev, r] };
-    } else out.push({ run: r });
+    if (!kinds.has(r.name)) kinds.set(r.name, new Set());
+    kinds.get(r.name)!.add(runPath(r) || 'файл');
   }
-  return out;
+  const files = [...new Set(runs.map(fileName))];
+  let title: string;
+  let meta: string[];
+  if (kinds.size === 1) {
+    const name = runs[0].name;
+    const verb = VERBS[name][busy ? 1 : 0];
+    const one = files.length === 1;
+    title = one ? `${verb} ${runPath(runs[0]) || files[0]}` : `${verb} ${plural(files.length, 'файл', 'файла', 'файлов')}`;
+    meta = [
+      one ? (name === 'read_file' ? plural(runs.length, 'часть', 'части', 'частей') : plural(runs.length, 'правка', 'правки', 'правок')) : files.join(', '),
+    ];
+  } else {
+    // «Создал 8 файлов, изменил 1, прочитал 2»: первое слово с большой буквы, остальные — с маленькой
+    title = [...kinds].map(([name, set], i) => {
+      const verb = VERBS[name][0];
+      const n = i === 0 ? plural(set.size, 'файл', 'файла', 'файлов') : String(set.size);
+      return `${i === 0 ? verb : verb.toLowerCase()} ${n}`;
+    }).join(', ');
+    meta = [files.join(', ')];
+  }
+  if (busy) title += '…';
+  if (errors) meta.push(`ошибок: ${errors}`);
+  const status: ToolRun['status'] = busy ? 'running' : errors === runs.length ? 'error' : 'done';
+  return (
+    <div className="tool-item">
+      <button
+        className={'tool-row ' + status + (open ? ' open' : '')}
+        onClick={() => !busy && setOpen((o) => !o)}
+        disabled={busy}
+        aria-expanded={busy ? undefined : open}
+      >
+        <span className={'tool-icon' + (busy ? ' busy' : '')}>
+          <RunIcon run={{ ...runs[0], status }} />
+        </span>
+        <span className={'tool-title' + (busy ? ' shimmer' : '')}>{title}</span>
+        <span className="tool-meta">{meta.join(', ')}</span>
+        {busy ? <span className="tool-chevron-space" /> : <I.Chevron size={15} className="tool-chevron" />}
+      </button>
+      {!busy && (
+        <Collapse open={open}>
+          <div className="tool-batch">
+            {runs.map((r) => (
+              <ToolRow key={r.id} run={r} />
+            ))}
+          </div>
+        </Collapse>
+      )}
+    </div>
+  );
+}
+
+type Item = { run: ToolRun } | { group: ToolRun[] } | { batch: ToolRun[] };
+
+/** Можно ли свернуть с соседями: создание, чтение и правки файлов, не ждущие ответа и без кнопки «Открыть» (страница .html). */
+const batchable = (r: ToolRun) => r.name in VERBS && r.status !== 'pending' && r.status !== 'denied' && !previewOf(r);
+
+/** Подряд идущие чтения или правки склеиваем: правки одного файла — с общим списком изменений, остальное — списком строк. */
+function groupRuns(runs: ToolRun[]): Item[] {
+  const chunks: ToolRun[][] = [];
+  for (const r of runs) {
+    const last = chunks[chunks.length - 1];
+    if (last && batchable(r) && batchable(last[0])) last.push(r);
+    else chunks.push([r]);
+  }
+  return chunks.map((c): Item => {
+    if (c.length === 1) return { run: c[0] };
+    const sameFile = new Set(c.map((r) => runPath(r))).size === 1;
+    return c.every((r) => r.name === 'edit_file') && sameFile ? { group: c } : { batch: c };
+  });
 }
 
 export function ToolRuns({ runs }: { runs: ToolRun[] }) {
@@ -278,7 +356,13 @@ export function ToolRuns({ runs }: { runs: ToolRun[] }) {
   return (
     <div className="tool-runs">
       {groupRuns(runs).map((it) =>
-        'group' in it ? <EditGroupRow key={it.group[0].id} runs={it.group} /> : <ToolRow key={it.run.id} run={it.run} />,
+        'group' in it ? (
+          <EditGroupRow key={it.group[0].id} runs={it.group} />
+        ) : 'batch' in it ? (
+          <BatchRow key={it.batch[0].id} runs={it.batch} />
+        ) : (
+          <ToolRow key={it.run.id} run={it.run} />
+        ),
       )}
     </div>
   );

@@ -1,12 +1,311 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import * as I from '../icons';
-import { REASONING_LEVELS, type AttachedFile, type Settings } from '../api';
+import { api, REASONING_LEVELS, type AttachedFile, type Settings } from '../api';
 import { COMMANDS, type SlashCommand } from '../commands';
 import { formatBytes, type ContextPart } from '../utils';
+import { startRecording, type Recording } from '../voice';
 import { GpuMeter } from './GpuMeter';
 import { Presence, useDismiss } from './Overlays';
 import { cachedModels, refreshModels } from './Pages';
-import type { SetupInfo } from '../api';
+import { DownloadRow, VoiceDesc, useDownloads } from './SetupWizard';
+import { ModelLogo } from './ModelLogo';
+import type { SetupInfo, VoiceModel } from '../api';
+
+/** Модель, которую микрофон предлагает скачать первой: лучшая для русского (как в каталоге на сервере). */
+const FIRST_VOICE: VoiceModel = {
+  id: 'gigaam-v4',
+  name: 'GigaAM v4',
+  author: 'Сбер',
+  family: 'salute',
+  link: 'https://huggingface.co/ai-sage/GigaAM-v4',
+  desc: 'Лучшая точность для русского',
+  langs: 'Русский, английский',
+  sizeMb: 159,
+};
+
+type DictState = 'idle' | 'rec' | 'busy';
+
+const SR = 16000;
+/** Тише этого — пауза (громкость 0…1, как у полоски). */
+const QUIET = 0.12;
+/** Пауза такой длины после речи — граница фразы: фразу распознаём начисто и больше не трогаем. */
+const PAUSE_MS = 600;
+/** Совсем без пауз фразу режем на таком месте (по самому тихому месту последних 2 с). */
+const MAX_PHRASE_S = 15;
+
+/** Склеить распознанные фразы: пробел, а после запятой или посреди предложения — со строчной буквы. */
+function joinPhrases(a: string, b: string): string {
+  if (!a) return b;
+  if (!b) return a;
+  const midSentence = !/[.!?…]["»)]?$/.test(a);
+  const next = midSentence && /^[А-ЯЁA-Z][а-яёa-z]/.test(b) ? b.charAt(0).toLowerCase() + b.slice(1) : b;
+  return a + ' ' + next;
+}
+
+/**
+ * Голосовой ввод: запись, громкость для полоски и текст по ходу речи почти по словам.
+ * В паузах между фразами готовая фраза распознаётся начисто и фиксируется; по ходу речи 3–4 раза в секунду
+ * распознаётся только текущая фраза — это доли секунды. В конце остаётся распознать лишь последнюю фразу.
+ */
+function useDictation(onText: (t: string) => void, onError: (t: string) => void) {
+  const [state, setState] = useState<DictState>('idle');
+  const [interim, setInterim] = useState('');
+  const levels = useRef<Levels>({ list: [], at: 0 });
+  const rec = useRef<Recording | null>(null);
+  // Текущая фраза: откуда начинается, была ли в ней речь, сколько уже длится тишина
+  const phrase = useRef({ start: 0, spoke: false, quietFrom: -1, frames: [] as { at: number; level: number }[] });
+  // Зафиксированный текст и очередь фиксации (фразы распознаются по порядку)
+  const done = useRef({ text: '', chain: Promise.resolve() as Promise<void>, gen: 0 });
+  const live = useRef({ busy: false, len: 0 });
+
+  useEffect(() => () => rec.current?.cancel(), []);
+
+  const show = (tail: string) => setInterim(joinPhrases(done.current.text, tail));
+
+  /** Зафиксировать фразу [from, to): распознать начисто и дописать к готовому тексту. */
+  const commit = (r: Recording, from: number, to: number) => {
+    const gen = done.current.gen;
+    const samples = r.slice(from, to);
+    done.current.chain = done.current.chain.then(async () => {
+      if (samples.length < SR * 0.2) return;
+      const t = (await api.transcribe(samples).catch(() => '')).trim();
+      if (gen !== done.current.gen || !t) return;
+      done.current.text = joinPhrases(done.current.text, t);
+    });
+  };
+
+  const cancel = () => {
+    rec.current?.cancel();
+    rec.current = null;
+    done.current.gen++;
+    setInterim('');
+    setState('idle');
+  };
+
+  useEffect(() => {
+    if (state !== 'rec') return;
+    const onKey = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && cancel();
+    window.addEventListener('keydown', onKey);
+    // Текущая фраза — заново каждые 0,15 с (если прибавилось хотя бы 0,12 с и прошлый раз уже ответил).
+    // Фраза в несколько секунд распознаётся за ~0,1 с, так что текст идёт почти по словам
+    const t = window.setInterval(() => {
+      const r = rec.current;
+      if (!r || live.current.busy) return;
+      const { start } = phrase.current;
+      const len = r.length();
+      if (len - start < SR * 0.3 || len - live.current.len < SR * 0.12) return;
+      live.current = { busy: true, len };
+      const gen = done.current.gen;
+      api
+        .transcribe(r.slice(start, len))
+        .then(
+          (txt) => {
+            if (rec.current !== r || gen !== done.current.gen || phrase.current.start !== start) return;
+            // Пока говорите, последнее слово могло оборваться на середине («докон») — его не показываем
+            const speaking = phrase.current.spoke && phrase.current.quietFrom < 0;
+            const t = txt.trim();
+            show(speaking ? t.replace(/\s*\S+$/, '') : t);
+          },
+          () => {},
+        )
+        .finally(() => (live.current.busy = false));
+    }, 150);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.clearInterval(t);
+    };
+  }, [state]);
+
+  /** Громкость пришла: полоска и поиск пауз между фразами. */
+  const onLevel = (level: number, at: number) => {
+    const lv = levels.current.list;
+    lv.push(lv.length ? lv[lv.length - 1] * 0.35 + level * 0.65 : level);
+    if (lv.length > 400) lv.splice(0, lv.length - 400);
+    levels.current.at = performance.now();
+    const r = rec.current;
+    if (!r) return;
+    const p = phrase.current;
+    p.frames.push({ at, level });
+    if (p.frames.length > 40) p.frames.shift();
+    if (level >= QUIET) {
+      p.spoke = true;
+      p.quietFrom = -1;
+    } else if (p.quietFrom < 0) p.quietFrom = at;
+    let cut = -1;
+    // Пауза после речи — режем посередине паузы
+    if (p.spoke && p.quietFrom >= 0 && at - p.quietFrom >= (SR * PAUSE_MS) / 1000) cut = Math.round((p.quietFrom + at) / 2);
+    // Говорят без пауз — режем по самому тихому месту последних 2 секунд
+    else if (at - p.start > SR * MAX_PHRASE_S) cut = p.frames.reduce((m, f) => (f.level < m.level ? f : m), p.frames[0]).at;
+    if (cut <= p.start) return;
+    commit(r, p.start, cut);
+    phrase.current = { start: cut, spoke: false, quietFrom: -1, frames: [] };
+    live.current.len = 0;
+    // Фраза ушла на чистовое распознавание — пока оно идёт, показываем её последний набросок как есть
+    void done.current.chain.then(() => rec.current === r && phrase.current.start === cut && show(''));
+  };
+
+  const toggle = async () => {
+    if (state === 'busy') return;
+    if (state === 'rec') {
+      const r = rec.current;
+      rec.current = null;
+      if (!r) return setState('idle');
+      setState('busy');
+      try {
+        await r.stop();
+        // Осталось распознать только последнюю фразу
+        commit(r, phrase.current.start, r.length());
+        await done.current.chain;
+        const text = done.current.text.trim();
+        if (text) onText(text);
+      } catch (e) {
+        onError('Не удалось распознать речь: ' + (e as Error).message);
+      } finally {
+        setInterim('');
+        setState('idle');
+      }
+      return;
+    }
+    levels.current = { list: [], at: 0 };
+    phrase.current = { start: 0, spoke: false, quietFrom: -1, frames: [] };
+    done.current = { text: '', chain: Promise.resolve(), gen: done.current.gen + 1 };
+    live.current = { busy: false, len: 0 };
+    setInterim('');
+    try {
+      rec.current = await startRecording(onLevel);
+      setState('rec');
+    } catch (e) {
+      const name = (e as DOMException).name;
+      onError(name === 'NotAllowedError' ? 'Нет доступа к микрофону' : name === 'NotFoundError' ? 'Микрофон не найден' : 'Не удалось включить микрофон');
+    }
+  };
+
+  return { state, interim, levels, toggle };
+}
+
+/** Громкости для полоски (новые — в конце) и когда пришла последняя. */
+type Levels = { list: number[]; at: number };
+
+/**
+ * Полоска громкости, как в Claude: редкие столбики плавно едут справа налево, тишина — точки.
+ * Новый столбик выезжает из-за правого края, старые тают у левого. Цвет — из CSS (color).
+ */
+function Waveform({ levels, active }: { levels: { current: Levels }; active: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    const color = getComputedStyle(c).color;
+    const STEP = 7; // расстояние между столбиками
+    const PER = 50; // столбик раз в 50 мс (так приходит громкость)
+    let raf = 0;
+    const draw = () => {
+      const dpr = window.devicePixelRatio || 1;
+      const w = c.clientWidth;
+      const h = c.clientHeight;
+      if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+      }
+      const g = c.getContext('2d');
+      if (!g) return;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, w, h);
+      g.fillStyle = color;
+      const { list, at } = levels.current;
+      // Плавный сдвиг между приходами громкости
+      const shift = active && at ? Math.min(1, (performance.now() - at) / PER) * STEP : 0;
+      const n = Math.ceil(w / STEP) + 1;
+      for (let i = 0; i < n; i++) {
+        const k = list.length - 1 - i;
+        const x = w - 4 - i * STEP - shift;
+        if (x < -2) break;
+        const v = k >= 0 ? list[k] : 0;
+        const bh = Math.max(2, Math.round(v * h * 0.9));
+        // Края тают: справа 12 px, слева 40 px
+        const edge = Math.min(1, (w - x) / 12, (x + 2) / 40);
+        g.globalAlpha = Math.max(0, edge) * (k >= 0 ? 0.9 : 0.3);
+        g.beginPath();
+        g.roundRect(x, Math.round((h - bh) / 2), 2, bh, 1);
+        g.fill();
+      }
+      if (active) raf = requestAnimationFrame(draw);
+    };
+    draw();
+    return () => cancelAnimationFrame(raf);
+  }, [active, levels]);
+  return <canvas ref={ref} className={'waveform' + (active ? '' : ' done')} aria-hidden="true" />;
+}
+
+/**
+ * Микрофон: нажали — пишем, нажали ещё раз — распознаём и вставляем текст в поле.
+ * Модели для голоса ещё нет — над кнопкой меню «скачать GigaAM v4».
+ */
+function VoiceMic({
+  state,
+  onToggle,
+  model,
+  onModel,
+  onOpenModels,
+}: {
+  state: DictState;
+  onToggle: () => void;
+  model: string | null;
+  onModel: (id: string) => void;
+  onOpenModels: () => void;
+}) {
+  const [setup, setSetup] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useDismiss(setup, () => setSetup(false), btnRef, menuRef);
+  const { jobs, start, stop, error } = useDownloads(undefined, (d) => {
+    if (d.id !== FIRST_VOICE.id) return;
+    onModel(d.id);
+    setSetup(false);
+  });
+
+  return (
+    <div className="mic-wrap">
+      <button
+        ref={btnRef}
+        className={'icon-btn ctl-btn mic' + (state === 'rec' ? ' rec' : '')}
+        aria-label={state === 'rec' ? 'Закончить запись' : 'Голосовой ввод'}
+        onClick={() => (model ? onToggle() : setSetup((o) => !o))}
+      >
+        {state === 'busy' ? <span className="spinner" /> : <I.Mic size={18} />}
+      </button>
+      <Presence when={setup}>
+        {() => (
+          <div className="menu voice-menu" ref={menuRef}>
+            <div className="menu-label">Голосовой ввод</div>
+            <DownloadRow
+              title={FIRST_VOICE.name}
+              desc={<VoiceDesc v={FIRST_VOICE} />}
+              icon={<ModelLogo family={FIRST_VOICE.family} />}
+              job={jobs[FIRST_VOICE.id]}
+              onStart={() => start(FIRST_VOICE.id)}
+              onStop={() => stop(FIRST_VOICE.id)}
+            />
+            {error && <div className="setup-fit slow voice-menu-error">{error}</div>}
+            <div className="menu-sep" />
+            <button
+              className="option"
+              onClick={() => {
+                setSetup(false);
+                onOpenModels();
+              }}
+            >
+              <span className="option-text">
+                <span className="option-title">Другие модели</span>
+              </span>
+              <I.CaretRight size={14} className="option-go" />
+            </button>
+          </div>
+        )}
+      </Presence>
+    </div>
+  );
+}
 
 interface Props {
   images: string[];
@@ -19,11 +318,20 @@ interface Props {
   /** Убрать файл (по имени) или целую папку (folder). */
   onRemoveFile: (name: string, folder?: string) => void;
   onSend: (text: string) => void;
+  /** Пока модель отвечает: сообщение встаёт в очередь — агент получит его после текущего шага. */
+  onQueue: (text: string) => void;
+  /** Очередь сообщений (видна над полем, можно убрать). */
+  queued: string[];
+  onUnqueue: (index: number) => void;
   onStop: () => void;
   onCommand: (name: string) => void;
   streaming: boolean;
-  voiceEnabled: boolean;
-  onMic: () => void;
+  /** Модель для голосового ввода; null — ещё не скачана, микрофон предложит её скачать. */
+  voiceModel: string | null;
+  onVoiceModel: (id: string) => void;
+  /** «Другие модели» — страница «Модели», раздел «Для голоса». */
+  onOpenVoiceModels: () => void;
+  onError: (text: string) => void;
   autoFocusKey: string;
   /** Из чего состоит контекст модели (без текста черновика). */
   context: { parts: ContextPart[]; exact: boolean };
@@ -202,8 +510,21 @@ function ContextRing({ parts, size, onCompact }: { parts: ContextPart[]; size: n
   const c = 2 * Math.PI * r;
   const level = pct > 0.9 ? 'danger' : pct > 0.7 ? 'warn' : '';
   const shown = parts.filter((x) => x.tokens > 0);
+  // Окно открывается нажатием (не наведением): мышь, идущая к микрофону, его не задевает
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useDismiss(open, () => setOpen(false), ref);
   return (
-    <div className={'context-ring ' + level} tabIndex={0} aria-label={`Контекст занят на ${Math.round(pct * 100)} %`}>
+    <div
+      ref={ref}
+      className={'context-ring ' + level + (open ? ' open' : '')}
+      tabIndex={0}
+      role="button"
+      aria-expanded={open}
+      aria-label={`Контекст занят на ${Math.round(pct * 100)} %`}
+      onClick={(e) => !(e.target as HTMLElement).closest('.context-pop') && setOpen((o) => !o)}
+      onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), setOpen((o) => !o))}
+    >
       <svg width="20" height="20" viewBox="0 0 20 20">
         <circle cx="10" cy="10" r={r} className="ring-bg" />
         <circle
@@ -268,6 +589,26 @@ export function Composer(p: Props) {
   const [cmdSel, setCmdSel] = useState(0);
   const [cmdDismissed, setCmdDismissed] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
+  /** Распознанная речь — туда, где стоит курсор, с пробелами по краям. */
+  const insertText = (t: string) => {
+    const el = ta.current;
+    setText((prev) => {
+      const a = el && document.activeElement === el ? el.selectionStart : prev.length;
+      const b = el && document.activeElement === el ? el.selectionEnd : prev.length;
+      const before = prev.slice(0, a);
+      const after = prev.slice(b);
+      return before + (before && !/\s$/.test(before) ? ' ' : '') + t + (after && !/^\s/.test(after) ? ' ' : '') + after;
+    });
+    el?.focus();
+  };
+  const dict = useDictation(insertText, p.onError);
+  const dictating = dict.state !== 'idle';
+  // Запись закончилась — курсор обратно в поле, к вставленному тексту
+  const wasDictating = useRef(false);
+  useEffect(() => {
+    if (wasDictating.current && !dictating) ta.current?.focus();
+    wasDictating.current = dictating;
+  }, [dictating]);
   const plusBtnRef = useRef<HTMLButtonElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
 
@@ -288,15 +629,43 @@ export function Composer(p: Props) {
     p.onCommand(c.name);
   };
 
-  // Высота поля подстраивается под текст; полоса прокрутки — только если текст не влезает
-  useEffect(() => {
+  // Высота поля подстраивается под текст; полоса прокрутки — только если текст не влезает.
+  // До отрисовки и раньше плавной смены высоты ниже — иначе в конце был бы рывок
+  useLayoutEffect(() => {
     const el = ta.current;
     if (!el) return;
     el.style.height = 'auto';
-    const max = window.innerHeight * 0.4;
+    // Не выше 12 строк (и трети окна) — дальше прокрутка
+    const max = Math.min(240, window.innerHeight * 0.3);
     el.style.height = Math.min(el.scrollHeight, max) + 'px';
     el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
-  }, [text]);
+  }, [text, dictating]);
+  // Высота поля меняется плавно (запись ↔ текст, строка «Слушаю…»): кнопки внизу стоят, поле растёт вверх
+  const boxRef = useRef<HTMLDivElement>(null);
+  const boxH = useRef(0);
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    boxH.current = el.offsetHeight;
+    const ro = new ResizeObserver(() => (boxH.current = el.offsetHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const from = boxH.current;
+    const to = el.offsetHeight;
+    if (!from || Math.abs(from - to) < 2) return;
+    // overflow: hidden — только на время анимации, иначе обрезались бы меню над кнопками
+    el.animate(
+      [
+        { height: from + 'px', overflow: 'hidden' },
+        { height: to + 'px', overflow: 'hidden' },
+      ],
+      { duration: 220, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)' },
+    );
+  }, [dictating, dict.interim]);
 
   useEffect(() => {
     ta.current?.focus();
@@ -306,6 +675,12 @@ export function Composer(p: Props) {
   useDismiss(plusOpen, () => setPlusOpen(false), plusBtnRef, plusMenuRef);
 
   const send = () => {
+    // Модель ещё отвечает — не обрываем, а ставим сообщение в очередь
+    if (p.streaming && text.trim()) {
+      p.onQueue(text.trim());
+      setText('');
+      return;
+    }
     if (!canSend) return;
     p.onSend(text.trim());
     setText('');
@@ -403,7 +778,7 @@ export function Composer(p: Props) {
           </div>
         )}</Presence>
 
-        <div className="composer">
+        <div className="composer" ref={boxRef}>
           {hasAttachments && (
             <div className="composer-attachments">
               {p.images.map((src, i) => (
@@ -446,18 +821,34 @@ export function Composer(p: Props) {
               ))}
             </div>
           )}
-          <div className="composer-row">
-            <button
-              ref={plusBtnRef}
-              className={'icon-btn' + (plusOpen ? ' pressed' : '')}
-              aria-label="Добавить"
-              onClick={() => setPlusOpen((o) => !o)}
-            >
-              <I.Plus size={18} className="plus-icon" />
-            </button>
+          {/* Очередь: написали, пока модель отвечает — уйдёт после текущего шага */}
+          {p.queued.length > 0 && (
+            <div className="queued">
+              {p.queued.map((q, i) => (
+                <div key={i} className="queued-item">
+                  <I.Clock size={14} />
+                  <span className="queued-text">{q}</span>
+                  <button className="icon-btn small" aria-label="Убрать из очереди" onClick={() => p.onUnqueue(i)}>
+                    <I.Close size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {/* Как в Claude: сверху текст на всю ширину, снизу строка кнопок */}
+          <div className="composer-input">
+            {/* Голос: уже написанное и распознанное по ходу речи (курсивом); пока ничего — «Слушаю…» */}
+            {dictating && (
+              <div className="dictation-text">
+                {text}
+                {text && ' '}
+                {dict.interim ? <em>{dict.interim}</em> : <em className="listening">Слушаю…</em>}
+              </div>
+            )}
             <textarea
               ref={ta}
               rows={1}
+              hidden={dictating}
               value={text}
               placeholder="Напишите сообщение или «/» для команд"
               onChange={(e) => {
@@ -473,28 +864,40 @@ export function Composer(p: Props) {
                 }
               }}
             />
-            {/* Как в Claude: тихие кнопки справа — «отправить» (↵) или «стоп» (■), и микрофон */}
-            {p.streaming ? (
+          </div>
+          <div className="composer-row">
+            <button
+              ref={plusBtnRef}
+              className={'icon-btn' + (plusOpen ? ' pressed' : '')}
+              aria-label="Добавить"
+              onClick={() => setPlusOpen((o) => !o)}
+            >
+              <I.Plus size={18} className="plus-icon" />
+            </button>
+            {/* Посередине — пусто, а пока говорите — полоска громкости */}
+            {dictating ? <Waveform levels={dict.levels} active={dict.state === 'rec'} /> : <div className="composer-spacer" />}
+            <VoiceMic
+              state={dict.state}
+              onToggle={dict.toggle}
+              model={p.voiceModel}
+              onModel={p.onVoiceModel}
+              onOpenModels={p.onOpenVoiceModels}
+            />
+            {/* «Отправить» (↵) или «стоп» (■). Модель отвечает, а в поле есть текст — кнопка отправляет его в очередь */}
+            {p.streaming && !text.trim() ? (
               <button className="icon-btn ctl-btn stop" aria-label="Остановить ответ" onClick={p.onStop}>
                 <I.Stop size={15} emphasis="fill" />
               </button>
             ) : (
               <button
-                className={'icon-btn ctl-btn send' + (canSend ? ' ready' : '')}
-                aria-label="Отправить"
-                disabled={!canSend}
+                className={'icon-btn ctl-btn send' + (canSend || (p.streaming && text.trim()) ? ' ready' : '')}
+                aria-label={p.streaming ? 'Отправить, когда агент закончит шаг' : 'Отправить'}
+                disabled={!canSend && !(p.streaming && text.trim())}
                 onClick={send}
               >
                 <I.Enter size={18} />
               </button>
             )}
-            <button
-              className={'icon-btn ctl-btn mic' + (p.voiceEnabled ? '' : ' off')}
-              aria-label="Голосовой ввод"
-              onClick={p.onMic}
-            >
-              <I.Mic size={18} />
-            </button>
           </div>
         </div>
       </div>

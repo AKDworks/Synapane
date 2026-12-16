@@ -19,7 +19,7 @@ import {
   type StoredMessage,
   type ToolRun,
 } from './api';
-import { AGENT_TOOLS, DOC_TOOLS, MAX_AGENT_STEPS, folderName, parseArgs, plural } from './agent';
+import { AGENT_TOOLS, CODE_TOOLS, DOC_TOOLS, LOOP_REPEATS, MAX_AGENT_STEPS, MAX_ERRORS_IN_ROW, WRITE_TOOLS, folderName, parseArgs, plural } from './agent';
 
 const DOC_TOOL_NAMES = new Set(DOC_TOOLS.map((t) => t.function.name));
 /** Просят документ? Тогда в обычный чат передаём модели инструменты документов (иначе не тратим на них память). */
@@ -109,6 +109,21 @@ export default function App() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<StoredChat | null>(null);
   const [view, setView] = useState<View>('chat');
+  /** Страница «Модели»: модели для чата или для голоса. */
+  const [modelsTab, setModelsTab] = useState<'chat' | 'voice'>('chat');
+  /** Написали, пока модель отвечает: агент получит это после текущего шага, обычный чат — следующим сообщением. */
+  const queueRef = useRef<string[]>([]);
+  const [queued, setQueued] = useState<string[]>([]);
+  const setQueue = (q: string[]) => {
+    queueRef.current = q;
+    setQueued(q);
+  };
+  /** Забрать всю очередь одним сообщением. */
+  const takeQueue = () => {
+    const text = queueRef.current.join('\n\n');
+    setQueue([]);
+    return text;
+  };
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   /** Проект для нового чата (выбран в поле ввода или открыта страница проекта). */
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
@@ -651,7 +666,7 @@ export default function App() {
     if (settingsRef.current.chat.autoCompact && status.state === 'ready') {
       const compact = activeCompact(base);
       const parts = contextBreakdown({
-        rules: base.folder ? agentRules(folderName(base.folder)) + JSON.stringify(AGENT_TOOLS) : ARTIFACT_RULES,
+        rules: base.folder ? agentRules(folderName(base.folder)) + JSON.stringify(CODE_TOOLS) : ARTIFACT_RULES,
         profile: settings.profile.instructions,
         summary: compact?.summary,
         messages: [...visibleMessages(base.messages, compact), userMsg],
@@ -723,6 +738,7 @@ export default function App() {
    */
   const generate = async (working: StoredChat) => {
     let asst: StoredMessage = { id: uid(), role: 'assistant', content: '', createdAt: Date.now() };
+    const startedAt = performance.now();
     let autoOpened = false;
     const folder = working.folder;
 
@@ -795,22 +811,35 @@ export default function App() {
       };
       prepare();
       const lastUser = [...working.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
-      const docsWanted = !folder && (WANTS_DOC.test(lastUser) || working.messages.some((m) => m.steps?.some((st) => st.calls.some((c) => DOC_TOOL_NAMES.has(c.name)))));
+      // Документы (их описания длинные) даём модели, только когда о них речь — и в обычном чате, и в папке
+      const docsWanted = WANTS_DOC.test(lastUser) || working.messages.some((m) => m.steps?.some((st) => st.calls.some((c) => DOC_TOOL_NAMES.has(c.name))));
       /** Папка для документов обычного чата — узнаём у помощника при первом документе. */
       let docsDir: string | undefined;
       /** Сколько токенов занял прошлый запрос с ответом (точно, от llama-server). */
       let lastUsed = 0;
-      /** Память почти кончилась посреди ответа: тексты старых шагов этого ответа прячем (модель перечитает). */
-      let tight = false;
+      /**
+       * Память почти кончилась посреди ответа — сжимаем по ступеням:
+       * 1 — тексты старых шагов этого ответа прячем (последние 2 шага целиком, модель перечитает файлы);
+       * затем пересказываем разговор до этого ответа (если он есть);
+       * 2 — старые шаги одной строкой, целиком только последний; не хватило и этого — останавливаемся.
+       */
+      let tight = 0;
+      let retold = false;
+      // Защита от зацикливания: одинаковые действия без изменений файлов между ними и ошибки подряд
+      let changes = 0;
+      const repeats = new Map<string, number>();
+      let errorsInRow = 0;
+      let stuck = '';
 
       for (let step = 0; ; step++) {
         // Долгая работа агента: между шагами память может кончиться — сжимаем, не дожидаясь нового сообщения
         if (step > 0 && settingsRef.current.chat.autoCompact && status.state === 'ready' && lastUsed) {
           const fresh = (asst.steps?.at(-1)?.calls ?? []).reduce((n, c) => n + (c.output?.length ?? 0), 0) / 3;
           if (lastUsed + fresh > status.contextSize * AUTO_COMPACT_AT) {
-            if (!tight) tight = true;
-            else if (visibleMessages(working.messages, activeCompact(working)).length >= 2) {
+            if (!tight) tight = 1;
+            else if (!retold && visibleMessages(working.messages, activeCompact(working)).length >= 2) {
               // Уже прятали старые шаги, а места всё равно мало — пересказываем разговор до этого ответа
+              retold = true;
               const r = await compactChat(working);
               abortRef.current = ctrl;
               if (r === 'stopped') throw new DOMException('Остановлено', 'AbortError');
@@ -819,6 +848,11 @@ export default function App() {
                 prepare();
               }
               show(asst);
+            } else if (tight < 2) tight = 2;
+            else {
+              // Сжимать больше нечего: останавливаемся, а «продолжай» начнёт новый ответ — его уже можно будет пересказать
+              asst = { ...asst, content: '*Память модели заполнилась посреди работы. Напишите «продолжай» — разговор сожмётся, и я продолжу.*' };
+              break;
             }
           }
         }
@@ -826,10 +860,10 @@ export default function App() {
         const history = asst.steps?.length ? [...modelMessages, asst] : modelMessages;
         const stream = await api.chatCompletions(
           {
-            messages: [...system, ...toApiMessages(history, asst.id, tight ? 2 : undefined)],
+            messages: [...system, ...toApiMessages(history, asst.id, tight === 2 ? 1 : tight ? 2 : undefined, tight === 2)],
             stream: true,
-            // В проекте — всё (файлы, терминал, документы); в обычном чате — только документы и только когда о них речь
-            ...(folder || docsWanted ? { tools: folder ? AGENT_TOOLS : DOC_TOOLS, parallel_tool_calls: true } : {}),
+            // В проекте — файлы и терминал (и документы, когда о них речь); в обычном чате — только документы и только когда о них речь
+            ...(folder || docsWanted ? { tools: folder ? (docsWanted ? AGENT_TOOLS : CODE_TOOLS) : DOC_TOOLS, parallel_tool_calls: true } : {}),
             chat_template_kwargs: { enable_thinking: settings.chat.reasoning !== 'off' },
             ...reasoningBudget(settings.chat.reasoning),
             temperature: settings.chat.temperature,
@@ -937,7 +971,19 @@ export default function App() {
             }
             const where = folder ?? (docsDir ??= await api.docsFolder());
             const r = await api.runTool(where, call.name, parseArgs(call.arguments), { turn: asst.id, signal: ctrl.signal });
-            patchCall(call.id, { status: r.ok ? 'done' : 'error', output: r.output, info: r.info });
+            // То же действие с теми же параметрами, а файлы с тех пор не менялись: результат будет тем же.
+            // Ожидание вывода фоновой команды (read_output) повторять можно — сервер мог ещё не ответить.
+            const sig = `${call.name}|${call.arguments}|${changes}`;
+            const seen = call.name === 'read_output' ? 0 : (repeats.get(sig) ?? 0) + 1;
+            repeats.set(sig, seen);
+            let output = r.output;
+            if (seen === LOOP_REPEATS - 1)
+              output += '\n\n(Это действие уже было с теми же параметрами, результат тот же. Не повторяй его: сделай следующий шаг или ответь.)';
+            if (seen >= LOOP_REPEATS) stuck = 'повторял одно и то же действие';
+            if (r.ok && WRITE_TOOLS.has(call.name)) changes++;
+            errorsInRow = r.ok ? 0 : errorsInRow + 1;
+            if (errorsInRow >= MAX_ERRORS_IN_ROW) stuck = `${plural(errorsInRow, 'ошибка', 'ошибки', 'ошибок')} подряд`;
+            patchCall(call.id, { status: r.ok ? 'done' : 'error', output, info: r.info });
             // Документ готов — сразу показываем его справа, как артефакт
             if (r.ok && DOC_TOOL_NAMES.has(call.name)) openDocRun({ ...call, status: 'done', output: r.output, info: r.info });
           } catch (e) {
@@ -945,11 +991,23 @@ export default function App() {
             else patchCall(call.id, { status: 'error', output: (e as Error).message });
           }
         }
+        // Написали, пока агент работал: отдаём модели сразу после результатов этого шага
+        if (folder && queueRef.current.length && !ctrl.signal.aborted) {
+          const note = takeQueue();
+          const steps = [...(asst.steps ?? [])];
+          steps[steps.length - 1] = { ...steps[steps.length - 1], note };
+          asst = { ...asst, steps };
+          show(asst);
+        }
         // Промежуточное сохранение: если окно закроют посреди работы, сделанное останется в чате
         api.saveChat(withTitle({ ...working, updatedAt: Date.now(), messages: [...working.messages, asst] })).catch(() => {});
         if (ctrl.signal.aborted) throw new DOMException('Остановлено', 'AbortError');
+        if (stuck) {
+          asst = { ...asst, content: `*Остановился: ${stuck}. Подскажите, как быть дальше, или напишите «продолжай».*` };
+          break;
+        }
         if (step + 1 >= MAX_AGENT_STEPS) {
-          asst = { ...asst, content: `*Остановился: больше ${MAX_AGENT_STEPS} шагов подряд. Напишите «продолжай», если нужно ещё.*` };
+          asst = { ...asst, content: `*Остановился после ${MAX_AGENT_STEPS} шагов. Напишите «продолжай», если нужно ещё.*` };
           break;
         }
       }
@@ -974,9 +1032,11 @@ export default function App() {
           tokens: predicted || timings.predicted_n,
           tokensPerSecond: timings.predicted_per_second,
           promptTokens: (timings.cache_n ?? 0) + timings.prompt_n,
+          durationMs: performance.now() - startedAt,
         },
       };
-    else if (tokens > 1 && elapsed > 0) asst = { ...asst, stats: { tokens, tokensPerSecond: (tokens - 1) / elapsed } };
+    else if (tokens > 1 && elapsed > 0)
+      asst = { ...asst, stats: { tokens, tokensPerSecond: (tokens - 1) / elapsed, durationMs: performance.now() - startedAt } };
 
     const final: StoredChat = withTitle({ ...working, updatedAt: Date.now(), messages: [...working.messages, asst] });
     setChat((prev) => (prev && prev.id !== final.id ? prev : final));
@@ -989,6 +1049,11 @@ export default function App() {
       if (final.messages.length === 2 && !final.titleSource && asst.content && !asst.stopped) void autoTitle(final);
     } catch (e) {
       showToast((e as Error).message);
+    }
+    // Осталось в очереди (ответ кончился раньше следующего шага) — отправляем следующим сообщением
+    if (queueRef.current.length) {
+      const text = takeQueue();
+      await generate({ ...final, updatedAt: Date.now(), messages: [...final.messages, { id: uid(), role: 'user', content: text, createdAt: Date.now() }] });
     }
   };
 
@@ -1047,6 +1112,9 @@ export default function App() {
 
   // ---------- Действия с чатами ----------
   const newChat = useCallback(() => {
+    // Ушли в другой чат — недоставленная очередь к нему не относится
+    queueRef.current = [];
+    setQueued([]);
     stop();
     setView('chat');
     setChat(null);
@@ -1076,6 +1144,8 @@ export default function App() {
   const openChat = async (id: string) => {
     setView('chat');
     if (chat?.id === id) return;
+    queueRef.current = [];
+    setQueued([]);
     stop();
     setOpenArtifact(null);
     setChat(await api.getChat(id));
@@ -1245,7 +1315,7 @@ export default function App() {
     chat && !streaming && shownToModel.length >= 2 ? () => void compactChat(chat).then((r) => r && r !== 'stopped' && showToast('Контекст сжат')) : undefined;
   const context = contextBreakdown({
     // В режиме папки вместо правил артефактов — правила агента и описания инструментов
-    rules: currentFolder ? agentRules(folderName(currentFolder)) + JSON.stringify(AGENT_TOOLS) : ARTIFACT_RULES,
+    rules: currentFolder ? agentRules(folderName(currentFolder)) + JSON.stringify(CODE_TOOLS) : ARTIFACT_RULES,
     profile: settings.profile.instructions,
     summary: chatCompact?.summary,
     messages: shownToModel,
@@ -1267,15 +1337,19 @@ export default function App() {
         }))
       }
       onSend={send}
+      onQueue={(t) => setQueue([...queueRef.current, t])}
+      queued={queued}
+      onUnqueue={(i) => setQueue(queueRef.current.filter((_, k) => k !== i))}
       onStop={stop}
       onCommand={runCommand}
       streaming={streaming}
-      voiceEnabled={settings.voice.enabled}
-      onMic={() => {
-        // Голос ещё не включён — открываем настройки сразу на разделе «Голос»
-        setSettingsTab('voice');
-        setSettingsOpen(true);
+      voiceModel={settings.voice.model}
+      onVoiceModel={(id) => updateSettings({ ...settings, voice: { model: id } })}
+      onOpenVoiceModels={() => {
+        setModelsTab('voice');
+        setView('models');
       }}
+      onError={(t) => showToast(t, 5000)}
       autoFocusKey={(chat?.id ?? 'new') + view}
       context={context}
       chat={settings.chat}
@@ -1436,13 +1510,17 @@ export default function App() {
 
       {view === 'artifacts' && (
         <main className="main">
-          <ArtifactsPage onOpen={openArtifactFromList} />
+          <ArtifactsPage onOpen={openArtifactFromList} onNew={newChat} />
         </main>
       )}
       {view === 'models' && (
         <main className="main">
           <ModelsPage
+            tab={modelsTab}
+            onTab={setModelsTab}
             onSwitched={modelSwitched}
+            voiceModel={settings.voice.model}
+            onVoiceModel={(id) => updateSettings({ ...settings, voice: { model: id } })}
           />
         </main>
       )}
@@ -1603,10 +1681,17 @@ export default function App() {
           chatCount={chats.length}
           contextSize={status.contextSize}
           baseContextSize={status.baseContextSize ?? status.contextSize}
+          maxContextSize={status.state === 'ready' ? status.maxContextSize : undefined}
           onChange={changeSettings}
           onExport={exportChats}
           onDeleteAll={deleteAllChats}
           onRunSetup={() => setSetupOpen(true)}
+          onOpenVoiceModels={() => {
+            setSettingsOpen(false);
+            setSettingsTab('general');
+            setModelsTab('voice');
+            setView('models');
+          }}
           onClose={() => {
             setSettingsOpen(false);
             setSettingsTab('general');
