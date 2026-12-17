@@ -1,7 +1,7 @@
 /*
  * ТЕМА SYNAPANE — все цвета, шрифты, отступы и скругления здесь.
  * Хочешь поменять вид — меняй значения в этом файле.
- * Светлая тема позже: добавим блок [data-theme='light'] с теми же переменными.
+ * Светлая тема — блок [data-theme='light'] ниже: в нём только цвета, размеры общие.
  */
 
 :root,
@@ -132,4 +132,61 @@
   --hl-punct: #b5b2a8;
 
   color-scheme: dark;
+}
+
+/* ---------- Светлая тема: тёплая бумага, те же оттенки, что у тёмной ---------- */
+[data-theme='light'] {
+  --bg-app: #faf9f5;
+  --bg-sidebar: #f3f1ea;
+  --bg-composer: #ffffff;
+  --bg-user-msg: #eceae1;
+  --bg-elevated: #ffffff;
+  --bg-hover: rgba(31, 30, 29, 0.05);
+  --bg-active: rgba(31, 30, 29, 0.085);
+  --bg-code: #f2f0e8;
+  --bg-code-header: #e9e6dc;
+  --bg-overlay: rgba(20, 20, 19, 0.32);
+
+  --text-primary: #1f1e1d;
+  --text-secondary: #3d3c38;
+  --text-muted: #6b6962;
+  --text-faint: #98958c;
+  --text-on-accent: #ffffff;
+  --knob: #ffffff;
+
+  --accent: #c96442;
+  --accent-hover: #b4532f;
+  --accent-soft: rgba(201, 100, 66, 0.12);
+  --danger: #c43d31;
+  --danger-soft: rgba(196, 61, 49, 0.1);
+  --voice: #2f6fe0;
+  --voice-soft: rgba(47, 111, 224, 0.12);
+  --success: #3d8a4a;
+
+  --border: rgba(31, 30, 29, 0.12);
+  --border-strong: rgba(31, 30, 29, 0.2);
+  --border-focus: rgba(31, 30, 29, 0.32);
+
+  --ctx-rules: #6f63c9;
+  --ctx-profile: #2f9a80;
+  --ctx-project: #c48a2c;
+  --ctx-summary: #a85d96;
+  --ctx-messages: #c96442;
+  --ctx-attachments: #3f80c9;
+  --gpu-model: #6f63c9;
+  --gpu-other: #b3afa5;
+
+  --shadow-composer: 0 4px 20px rgba(31, 30, 29, 0.07);
+  --shadow-menu: 0 8px 28px rgba(31, 30, 29, 0.14);
+
+  --hl-keyword: #b0532c;
+  --hl-string: #4f7a24;
+  --hl-number: #9a3f8f;
+  --hl-comment: #918d82;
+  --hl-function: #2d68a6;
+  --hl-type: #8f6a00;
+  --hl-variable: #a54e35;
+  --hl-punct: #5f5d57;
+
+  color-scheme: light;
 }

@@ -79,21 +79,25 @@ export function LoadingScreen({ status, onRetry }: { status: ModelStatus; onRetr
   return (
     <div className="loading-screen">
       <div className="loading-logo">
-        <Logo size={72} tile />
+        <Logo size={88} tile />
       </div>
       {status.state === 'error' ? (
         <StartError status={status} onRetry={onRetry} />
       ) : (
         <>
           <h1>Запуск Synapane</h1>
-          {/* key — при смене строки она плавно появляется заново */}
-          <p key={line} className="loading-line">
-            {line}
-          </p>
-          <div className="progress">
-            <div className="progress-fill" style={{ width: `${percent}%` }} />
+          <div className="loading-box">
+            <div className="progress">
+              <div className="progress-fill" style={{ width: `${percent}%` }} />
+            </div>
+            {/* Этап слева, проценты справа. key — при смене строки она плавно появляется заново */}
+            <div className="loading-row">
+              <p key={line} className="loading-line">
+                {line}
+              </p>
+              <span className="loading-percent">{percent} %</span>
+            </div>
           </div>
-          <div className="loading-percent">{percent} %</div>
         </>
       )}
     </div>
@@ -164,7 +168,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
   );
 }
 
-/** Подложка переключателя из нескольких вариантов плавно переезжает к выбранному (как у Claude).
+/** Подложка переключателя из нескольких вариантов плавно переезжает к выбранному.
  *  Вешается на .segmented: меряет кнопку .on и кладёт её место в CSS-переменные. */
 export function useSlidingThumb<T extends HTMLElement>(dep: unknown) {
   const ref = useRef<T>(null);

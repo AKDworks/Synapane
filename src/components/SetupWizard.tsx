@@ -3,6 +3,7 @@
  * Без неё модель не запускается. Всё, что Synapane нашёл сам, уже подставлено — остаётся «Дальше».
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { quantOf } from '../api/logic';
 import * as I from '../icons';
 import { api, CONTEXT_SCALES, type ContextScale, type DownloadState, type SetupInfo, type SetupModel, type VoiceModel } from '../api';
 import { Logo } from './Logo';
@@ -29,13 +30,6 @@ export function FitLabel({ name, sizeMb, info }: { name: string; sizeMb: number;
   // Остаток модели помещается в оперативную память с запасом для Windows и программ
   if (moe && sizeMb * 1.05 <= info.gpu.totalMb + info.ramMb * 0.6) return <span className="setup-fit ok">Частично в ОЗУ, скорость сохраняется</span>;
   return <span className="setup-fit slow">Превышает видеопамять, скорость ниже</span>;
-}
-
-/** Совет по памяти модели: чем больше свободной видеопамяти после модели, тем больше можно. */
-function recommendScale(m: SetupModel | undefined, gpu: SetupInfo['gpu']): Scale {
-  if (!m || !gpu) return 1;
-  const spare = spareMb(m, gpu.totalMb);
-  return spare > 6000 ? 4 : spare > 2500 ? 2 : 1;
 }
 
 /** Карточка-вариант: значок, название, строка пояснения, отметка справа. */
@@ -194,8 +188,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
   const [server, setServer] = useState<string | null>(null);
   const [models, setModels] = useState<SetupModel[]>([]);
   const [model, setModel] = useState<string | null>(null);
-  const [scale, setScale] = useState<Scale>(1);
-  const [scaleTouched, setScaleTouched] = useState(false);
+  const [scale, setScale] = useState<Scale>(4);
   const [name, setName] = useState('');
   // Модель для голоса — необязательно, шаг можно пропустить
   const [voices, setVoices] = useState<VoiceModel[]>([]);
@@ -242,11 +235,6 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
   const toDownload = (info?.catalog ?? []).filter((c) => !models.some((m) => c.path && m.path.toLowerCase() === c.path.toLowerCase()) && jobs[c.id]?.state !== 'done');
 
   const current = models.find((m) => m.path.toLowerCase() === model?.toLowerCase());
-  const recommended = recommendScale(current, info?.gpu ?? null);
-  // Пока человек сам не выбирал память — ставим совет под выбранную модель
-  useEffect(() => {
-    if (!scaleTouched && info) setScale(recommended);
-  }, [recommended, scaleTouched, info]);
   // Выбрали модель с меньшим пределом памяти — уменьшаем выбранный размер до него
   const maxContext = current?.maxContext;
   useEffect(() => {
@@ -380,7 +368,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                           title={m.name}
                           desc={
                             <>
-                              {gb(m.sizeMb)} ГБ
+                              {gb(m.sizeMb)} ГБ{quantOf(m.path) && ` · ${quantOf(m.path)}`}
                               <FitLabel name={m.name} sizeMb={m.sizeMb} info={info} />
                             </>
                           }
@@ -405,7 +393,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                             <>
                               <span className="model-desc">{c.desc}</span>
                               <span className="model-meta">
-                                {gb(c.sizeMb)} ГБ
+                                {gb(c.sizeMb)} ГБ{c.quant && ` · ${c.quant}`}
                                 <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
                               </span>
                             </>
@@ -441,7 +429,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                       title={`${Math.round((info.baseContextSize * n) / 1024)} тыс. токенов`}
                       desc={
                         n === 1
-                          ? 'Обычно, быстрее всего'
+                          ? 'Быстрее всего, короткие разговоры'
                           : n === 2
                             ? 'Длиннее разговоры'
                             : n === 4
@@ -453,12 +441,8 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                                   : 'Максимум для самых больших проектов'
                       }
                       disabled={!!current?.maxContext && n > 1 && info.baseContextSize * n > current.maxContext}
-                      badge={n === recommended && <span className="setup-badge">Советуем</span>}
                       active={scale === n}
-                      onClick={() => {
-                        setScale(n);
-                        setScaleTouched(true);
-                      }}
+                      onClick={() => setScale(n)}
                     />
                   ))}
                 </div>

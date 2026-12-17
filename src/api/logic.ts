@@ -4,8 +4,8 @@
  */
 import type { ChatSummary, Project, ProjectSummary, SearchResult, StoredChat } from './types.ts';
 
-export function chatSummary({ id, title, updatedAt, projectId, folder }: StoredChat): ChatSummary {
-  return { id, title, updatedAt, projectId, ...(folder ? { folder } : {}) };
+export function chatSummary({ id, title, updatedAt, projectId, folder, pinned }: StoredChat): ChatSummary {
+  return { id, title, updatedAt, projectId, ...(folder ? { folder } : {}), ...(pinned ? { pinned } : {}) };
 }
 
 export function listChatSummaries(chats: Iterable<StoredChat>): ChatSummary[] {
@@ -44,4 +44,10 @@ export function listProjectSummaries(projects: Iterable<Project>, chats: Iterabl
       return { id, name, description, ...(folder ? { folder } : {}), chatCount: own.length, updatedAt: last };
     })
     .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** Квантование из имени файла модели: «…-UD-Q4_K_M-00001-of-00002.gguf» → «Q4_K_M». Нет в имени — undefined. */
+export function quantOf(file: string): string | undefined {
+  const m = /[-_.](?:UD-)?(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)(?:-\d{5}-of-\d{5})?\.gguf$/i.exec(file);
+  return m ? m[1].toUpperCase() : undefined;
 }

@@ -13,9 +13,10 @@
   <img src="https://img.shields.io/badge/Vite-8-646CFF?logo=vite" alt="Vite 8">
   <img src="https://img.shields.io/badge/Node.js-24-5FA04E?logo=nodedotjs" alt="Node.js 24">
   <img src="https://img.shields.io/badge/llama.cpp-GGUF-orange" alt="llama.cpp">
-  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Версия 0.2.0">
+  <a href="https://github.com/AKDworks/Synapane/releases/latest"><img src="https://img.shields.io/github/v/release/AKDworks/Synapane?label=version&color=blue" alt="Последняя версия"></a>
   <img src="https://img.shields.io/badge/license-MIT-green" alt="Лицензия MIT">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4" alt="Windows">
+  <img src="https://img.shields.io/badge/GPU-NVIDIA%20%7C%20AMD-76B900" alt="Видеокарты NVIDIA и AMD">
 </p>
 
 <p>
@@ -49,6 +50,26 @@ npm run shortcut
 `npm run shortcut` создаёт на рабочем столе ярлыки «Synapane» (отдельное окно) и «Synapane в браузере» (вкладка). Без ярлыка Synapane запускается командой `npm start`.
 
 При первом запуске мастер находит llama.cpp и модели на дисках. Если их нет, он скачает сборку llama.cpp под вашу видеокарту (CUDA для NVIDIA, Vulkan для остальных) и модель из каталога.
+
+### Какая нужна видеокарта
+
+В таблице минимум для каждой модели из каталога, с тем квантованием, которое скачивает Synapane, и памятью модели 128 тыс. токенов.
+
+| Модель | Квантование | Размер | Видеопамять | ОЗУ |
+| --- | --- | --- | --- | --- |
+| Qwen3.5 4B | Q4_K_M | 2,6 ГБ | 6 ГБ | 16 ГБ |
+| Gemma 4 E4B | Q4_K_M | 4,6 ГБ | 8 ГБ | 16 ГБ |
+| Nemotron 3.5 Bolt E4B | Q4_K_XL | 4,7 ГБ | 8 ГБ | 16 ГБ |
+| Qwen3.5 9B | Q4_K_M | 5,3 ГБ | 8 ГБ | 16 ГБ |
+| Gemma 4 12B | Q4_K_M | 6,6 ГБ | 12 ГБ | 16 ГБ |
+| LFM2.5 24B A2B | Q4_K_XL | 13,9 ГБ | 8 ГБ | 16 ГБ |
+| Gemma 4 26B A4B | Q4_K_M | 15,8 ГБ | 12 ГБ | 16 ГБ |
+| GLM-4.7-Flash 30B A3B | Q4_K_XL | 16,3 ГБ | 12 ГБ | 16 ГБ |
+| Qwen4 35B A3B Heretic | IQ3_M | 25,8 ГБ | 12 ГБ | 32 ГБ |
+| Qwen4 35B A3B | Q4_K_M | 32,8 ГБ | 12 ГБ | 32 ГБ |
+| Qwen3.8 27B | Q4_K_M | 15,4 ГБ | 24 ГБ | 16 ГБ |
+
+Модели с A в названии (A2B, A3B, A4B) при каждом ответе задействуют только малую часть себя. Поэтому они не обязаны помещаться в видеопамять: остальное лежит в оперативной памяти, а скорость остаётся хорошей. Так Qwen4 35B A3B весом 33 ГБ работает на RTX 4070 с 12 ГБ. Обычные модели без A должны помещаться в видеопамять целиком, иначе они сильно замедляются.
 
 ## Возможности
 

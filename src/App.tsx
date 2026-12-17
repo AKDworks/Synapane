@@ -32,6 +32,7 @@ import { AUTO_COMPACT_AT, activeCompact, compactRequest, summaryNote, visibleMes
 import { Sidebar, type View } from './components/Sidebar';
 import { Message, type LiveInfo } from './components/Message';
 import { Composer } from './components/Composer';
+import { Starters } from './components/Starters';
 import { Logo } from './components/Logo';
 import {
   ConfirmModal,
@@ -59,6 +60,10 @@ import {
   makeTitle,
   readFiles,
   readFolder,
+  chatToMarkdown,
+  saveFile,
+  switchVersion,
+  allVersions,
   toApiMessages,
   uid,
   updateStick,
@@ -105,6 +110,7 @@ type PaneTab = PaneTabInput & { id: string };
 export default function App() {
   const [status, setStatus] = useState<ModelStatus>({ state: 'loading' });
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [prefill, setPrefill] = useState<{ text: string; n: number }>();
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SETTINGS.ui.sidebarWidth);
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<StoredChat | null>(null);
@@ -285,6 +291,31 @@ export default function App() {
     d.textSize = settings.ui.textSize;
     d.chatWidth = settings.ui.chatWidth;
   }, [settings.ui.chatFont, settings.ui.textSize, settings.ui.chatWidth]);
+
+  // Тема: светлая, тёмная или как в Windows (следим и за сменой в системе)
+  useEffect(() => {
+    const pref = settings.ui.theme;
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const apply = () => {
+      const t = pref === 'system' ? (mq.matches ? 'light' : 'dark') : pref;
+      const d = document.documentElement.dataset;
+      if (d.theme === t) return;
+      const set = () => {
+        d.theme = t;
+        document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t === 'light' ? '#faf9f5' : '#262624');
+      };
+      // Плавная смена: браузер растворяет старую картинку в новой
+      const vt = (document as Document & { startViewTransition?: (cb: () => void) => unknown }).startViewTransition;
+      if (vt && d.theme && !matchMedia('(prefers-reduced-motion: reduce)').matches) vt.call(document, set);
+      else set();
+    };
+    apply();
+    // Запомнить до следующего запуска: index.html поставит тему сразу, без вспышки тёмной
+    localStorage.setItem('synapane.theme', pref);
+    if (pref !== 'system') return;
+    mq.addEventListener('change', apply);
+    return () => mq.removeEventListener('change', apply);
+  }, [settings.ui.theme]);
 
   // Ошибки здесь не роняют интерфейс: если помощник недоступен, об этом скажет плашка сверху
   const refreshProjects = useCallback(async () => {
@@ -690,8 +721,19 @@ export default function App() {
   const regenerate = async () => {
     if (!chat || live) return;
     const msgs = chat.messages;
-    if (msgs[msgs.length - 1]?.role !== 'assistant') return;
-    await generate({ ...chat, updatedAt: Date.now(), messages: msgs.slice(0, -1) });
+    const last = msgs[msgs.length - 1];
+    if (last?.role !== 'assistant') return;
+    // Старый ответ не пропадает: он становится одним из вариантов
+    const versions = allVersions(last);
+    await generate({ ...chat, updatedAt: Date.now(), messages: msgs.slice(0, -1) }, { versions, versionIdx: versions.length });
+  };
+
+  /** Стрелки ‹ 1 / 2 ›: показать другой вариант ответа. */
+  const pickVersion = async (id: string, j: number) => {
+    if (!chat || live) return;
+    const next = { ...chat, messages: chat.messages.map((m) => (m.id === id ? switchVersion(m, j) : m)) };
+    setChat(next);
+    await api.saveChat(next);
   };
 
   /** Изменить своё сообщение: всё после него убирается, модель отвечает заново. */
@@ -736,8 +778,8 @@ export default function App() {
    * Если к чату привязана рабочая папка — это цикл агента: модель вызывает инструменты,
    * мы их выполняем и отдаём результат, пока модель не ответит текстом (или не нажали «стоп»).
    */
-  const generate = async (working: StoredChat) => {
-    let asst: StoredMessage = { id: uid(), role: 'assistant', content: '', createdAt: Date.now() };
+  const generate = async (working: StoredChat, base: Partial<StoredMessage> = {}) => {
+    let asst: StoredMessage = { ...base, id: uid(), role: 'assistant', content: '', createdAt: Date.now() };
     const startedAt = performance.now();
     let autoOpened = false;
     const folder = working.folder;
@@ -1045,7 +1087,7 @@ export default function App() {
     try {
       await api.saveChat(final);
       refreshChats();
-      // Первый ответ готов — пусть модель коротко назовёт чат (как в Claude Code)
+      // Первый ответ готов — пусть модель коротко назовёт чат
       if (final.messages.length === 2 && !final.titleSource && asst.content && !asst.stopped) void autoTitle(final);
     } catch (e) {
       showToast((e as Error).message);
@@ -1186,11 +1228,23 @@ export default function App() {
     const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), chats: all }, null, 2)], {
       type: 'application/json',
     });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `synapane-чаты-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    saveFile(`synapane-чаты-${new Date().toISOString().slice(0, 10)}.json`, blob);
+  };
+  /** «Скачать»: один чат файлом Markdown. */
+  const downloadChat = async (id: string) => {
+    const c = await api.getChat(id);
+    if (!c) return;
+    const name = c.title.replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80) || 'Чат';
+    saveFile(name + '.md', new Blob([chatToMarkdown(c)], { type: 'text/markdown' }));
+  };
+  /** Закрепить или открепить чат вверху списка. */
+  const pinChat = async (id: string) => {
+    const c = await api.getChat(id);
+    if (!c) return;
+    const { pinned, ...rest } = c;
+    await api.saveChat(pinned ? rest : { ...rest, pinned: true });
+    if (chat?.id === id) setChat((prev) => (prev ? { ...prev, pinned: pinned ? undefined : true } : prev));
+    refreshChats();
   };
   const deleteAllChats = async () => {
     stop();
@@ -1255,7 +1309,7 @@ export default function App() {
         e.preventDefault();
         newChat();
       } else if (k === 'Period' && !e.shiftKey) {
-        // Ctrl+. — показать или скрыть правую панель (как в Claude)
+        // Ctrl+. — показать или скрыть правую панель
         e.preventDefault();
         togglePanelRef.current();
       } else if (k === 'KeyB' && !e.shiftKey) {
@@ -1324,6 +1378,7 @@ export default function App() {
   const collapsed = narrow || settings.ui.sidebarCollapsed;
   const composer = (
     <Composer
+      prefill={prefill}
       images={attachments.images}
       files={attachments.files}
       onAddFiles={addFiles}
@@ -1503,6 +1558,8 @@ export default function App() {
         onNavigate={setView}
         onOpen={openChat}
         onRename={renameChat}
+        onPin={pinChat}
+        onDownload={downloadChat}
         onAutoTitle={retitleChat}
         onDelete={(id) => setConfirmDelete(id)}
         onSettings={() => setSettingsOpen(true)}
@@ -1566,6 +1623,7 @@ export default function App() {
                       isLast={i === chat!.messages.length - 1}
                       busy={streaming}
                       onRegenerate={regenerate}
+                      onVersion={(j) => pickVersion(m.id, j)}
                       onEdit={(text) => editMessage(m.id, text)}
                       onUndo={() => setConfirmUndo(m.id)}
                     />
@@ -1592,13 +1650,11 @@ export default function App() {
               </div>
             )}
             {composer}
-            <div className="disclaimer">
-              {usingMock
-                ? 'Режим разработки: отвечает заглушка, а не модель.'
-                : empty
-                  ? ''
-                  : 'Модель работает локально и может ошибаться.'}
-            </div>
+            {empty && <Starters onPick={(text) => setPrefill({ text, n: Date.now() })} />}
+          </div>
+          {/* Всегда в самом низу окна, и в пустом чате тоже */}
+          <div className="disclaimer">
+            {usingMock ? 'Режим разработки: отвечает заглушка, а не модель.' : 'Модель работает локально и может ошибаться.'}
           </div>
         </main>
       )}

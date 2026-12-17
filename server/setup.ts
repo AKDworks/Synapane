@@ -83,16 +83,53 @@ export function findServer(current?: string, extra: string[] = []): string | nul
   return null;
 }
 
+/** Файлы-дополнения LoRA: это не модели, их подключают к модели. */
+const LORA = /lora|denseonly/i;
+
+/** Дополнение LoRA к этой модели: лежит рядом и называется так же, без квантования (Qwen4-35B-A3B-Heretic-…). */
+export function loraNear(model: string): string | undefined {
+  const stem = path
+    .basename(model)
+    .replace(/(-\d{5}-of-\d{5})?\.gguf$/i, '')
+    .replace(/-(UD-)?(I?Q\d\w*|BF16|F16|F32)$/i, '')
+    .toLowerCase();
+  try {
+    const n = fs.readdirSync(path.dirname(model)).find((f) => /\.gguf$/i.test(f) && LORA.test(f) && f.toLowerCase().startsWith(stem + '-'));
+    return n ? path.join(path.dirname(model), n) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Размер модели: у разбитой на части (-00001-of-00003) — всех частей вместе. */
+function modelBytes(file: string): number {
+  const m = /-00001-of-(\d+)\.gguf$/i.exec(file);
+  if (!m) return fs.statSync(file).size;
+  let total = 0;
+  for (let i = 1; i <= Number(m[1]); i++) {
+    const part = file.replace(/-00001-of-/i, `-${String(i).padStart(5, '0')}-of-`);
+    if (fs.existsSync(part)) total += fs.statSync(part).size;
+  }
+  return total;
+}
+
 /** Модели .gguf в папке: без mmproj (это «глаза» модели, не сама модель) и без второй и дальше частей разбитых файлов. */
 export function modelsIn(dir: string): SetupModel[] {
   try {
     return fs
       .readdirSync(dir)
-      .filter((n) => /\.gguf$/i.test(n) && !/mmproj/i.test(n) && !/-0000[2-9]-of-\d+\.gguf$/i.test(n))
+      .filter((n) => /\.gguf$/i.test(n) && !/mmproj/i.test(n) && !LORA.test(n) && !/-0000[2-9]-of-\d+\.gguf$/i.test(n))
       .map((n) => {
         const p = path.join(dir, n);
         const maxContext = ggufContextLength(p);
-        return { path: p, name: prettyModelName(n), sizeMb: Math.round(fs.statSync(p).size / 1048576), ...(maxContext ? { maxContext } : {}) };
+        const lora = loraNear(p);
+        return {
+          path: p,
+          name: prettyModelName(n),
+          sizeMb: Math.round(modelBytes(p) / 1048576),
+          ...(maxContext ? { maxContext } : {}),
+          ...(lora ? { lora } : {}),
+        };
       })
       .filter((m) => m.sizeMb > 50) // LoRA и прочие мелкие файлы — не модели
       .sort((a, b) => a.name.localeCompare(b.name));

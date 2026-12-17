@@ -97,6 +97,8 @@ export const realApi: SynapaneApi = {
   getDownloads: () => call('/api/setup/downloads'),
   switchModel: (model) =>
     call('/api/model/switch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
+  setLora: (on) =>
+    call('/api/model/lora', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ on }) }),
   getVoiceModels: () => call('/api/voice/models'),
   transcribe: async (samples) =>
     (

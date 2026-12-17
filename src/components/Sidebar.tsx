@@ -30,6 +30,9 @@ interface Props {
   onNavigate: (v: View) => void;
   onOpen: (id: string) => void;
   onRename: (id: string, title: string) => void;
+  onPin: (id: string) => void;
+  /** «Скачать»: чат файлом. */
+  onDownload: (id: string) => void;
   /** «Придумать название»: модель называет чат по его началу. */
   onAutoTitle: (id: string) => void;
   onDelete: (id: string) => void;
@@ -63,6 +66,8 @@ function ChatItem({
   active,
   onOpen,
   onRename,
+  onPin,
+  onDownload,
   onAutoTitle,
   onDelete,
 }: {
@@ -70,6 +75,8 @@ function ChatItem({
   active: boolean;
   onOpen: () => void;
   onRename: (t: string) => void;
+  onPin: () => void;
+  onDownload: () => void;
   onAutoTitle: () => void;
   onDelete: () => void;
 }) {
@@ -144,6 +151,22 @@ function ChatItem({
             }}
           >
             <I.Thinking size={14} /> Придумать название
+          </button>
+          <button
+            onClick={() => {
+              setMenu(false);
+              onPin();
+            }}
+          >
+            <I.PushPin size={14} /> {chat.pinned ? 'Открепить' : 'Закрепить'}
+          </button>
+          <button
+            onClick={() => {
+              setMenu(false);
+              onDownload();
+            }}
+          >
+            <I.Download size={14} /> Скачать
           </button>
           <button
             className="danger"
@@ -285,7 +308,9 @@ function ProjectGroup({
 
 export function Sidebar(p: Props) {
   // Чаты без проекта — по датам, как раньше; чаты проектов — под своими проектами
-  const loose = p.chats.filter((c) => !c.projectId || !p.projects.some((x) => x.id === c.projectId));
+  // Закреплённые — отдельно сверху, из своих разделов они уходят
+  const pinned = p.chats.filter((c) => c.pinned);
+  const loose = p.chats.filter((c) => !c.pinned && (!c.projectId || !p.projects.some((x) => x.id === c.projectId)));
   const [resizing, setResizing] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<string[]>(() => {
     try {
@@ -317,6 +342,8 @@ export function Sidebar(p: Props) {
       active={p.view === 'chat' && c.id === p.currentId}
       onOpen={() => p.onOpen(c.id)}
       onRename={(t) => p.onRename(c.id, t)}
+      onPin={() => p.onPin(c.id)}
+      onDownload={() => p.onDownload(c.id)}
       onAutoTitle={() => p.onAutoTitle(c.id)}
       onDelete={() => p.onDelete(c.id)}
     />
@@ -374,6 +401,12 @@ export function Sidebar(p: Props) {
       </nav>
 
       <div className="chat-list">
+        {pinned.length > 0 && (
+          <div className="chat-section">
+            <div className="chat-section-label">Закреплённые</div>
+            {pinned.map(chatItem)}
+          </div>
+        )}
         <div className={'chat-section' + (sectionCollapsed ? ' collapsed' : '')}>
           <div className="section-head">
             <button className="section-head-title" onClick={toggleSection} aria-expanded={!sectionCollapsed}>
@@ -419,7 +452,7 @@ export function Sidebar(p: Props) {
                 <ProjectGroup
                   key={pr.id}
                   project={pr}
-                  chats={p.chats.filter((c) => c.projectId === pr.id)}
+                  chats={p.chats.filter((c) => c.projectId === pr.id && !c.pinned)}
                   collapsed={collapsedIds.includes(pr.id)}
                   onToggle={() => toggleProject(pr.id)}
                   item={chatItem}

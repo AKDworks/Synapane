@@ -10,6 +10,7 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { CatalogModel, DownloadState, VoiceModel } from '../src/api/types.ts';
+import { quantOf } from '../src/api/logic.ts';
 
 /**
  * Проверенные модели (сборки unsloth на Hugging Face), по семействам и размеру. В files первым идёт сам файл модели,
@@ -23,6 +24,12 @@ const CATALOG: (CatalogModel & { repo: string; base: string; files: { path: stri
     ['UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf', 22568],
     ['UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf', 10987],
     ['mmproj-F16.gguf', 858],
+  ]),
+  m('qwen4-35b-a3b-heretic', 'Qwen4 35B A3B Heretic', 'qwen', 'Флагман Qwen без цензуры', 'synthetic0x/Qwen4-35B-A3B-Heretic-GGUF', 'Qwen4-35B-A3B-Heretic', [
+    ['Qwen4-35B-A3B-Heretic-IQ3_M.gguf', 26454],
+    ['mmproj-Qwen4-35B-A3B-Heretic-BF16.gguf', 861],
+    // Дополнение V2: включается переключателем на странице «Модели»
+    ['Qwen4-35B-A3B-Heretic-V2-DenseOnly.gguf', 2],
   ]),
   m('gemma-4-e4b', 'Gemma 4 E4B', 'gemma', 'Компактная и отзывчивая', 'unsloth/gemma-4-E4B-it-GGUF', 'gemma-4-E4B', [['gemma-4-E4B-it-Q4_K_M.gguf', 4747], ['mmproj-F16.gguf', 944]]),
   m('gemma-4-12b', 'Gemma 4 12B', 'gemma', 'Высокое качество при умеренных требованиях', 'unsloth/gemma-4-12b-it-GGUF', 'gemma-4-12b', [['gemma-4-12b-it-Q4_K_M.gguf', 6792], ['mmproj-F16.gguf', 167]]),
@@ -43,10 +50,11 @@ function m(id: string, name: string, family: string, desc: string, repo: string,
     files: files.map(([path, mb]) => ({ path, mb })),
     sizeMb: files.filter(([p]) => !/mmproj/i.test(p)).reduce((s, [, mb]) => s + mb, 0),
     link: `https://huggingface.co/models?library=gguf&sort=downloads&search=${encodeURIComponent(base)}`,
+    quant: quantOf(files[0][0]),
   };
 }
 
-export const catalog = (): CatalogModel[] => CATALOG.map(({ id, name, family, desc, sizeMb, link }) => ({ id, name, family, desc, sizeMb, link }));
+export const catalog = (): CatalogModel[] => CATALOG.map(({ id, name, family, desc, sizeMb, link, quant }) => ({ id, name, family, desc, sizeMb, link, quant }));
 
 const jobs = new Map<string, DownloadState & { abort?: AbortController }>();
 export const downloads = (): DownloadState[] => [...jobs.values()].map(({ abort: _a, ...s }) => s);

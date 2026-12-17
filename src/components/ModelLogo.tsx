@@ -41,5 +41,5 @@ export function familyOf(name: string): string | undefined {
 export function ModelLogo({ family, size = 20 }: { family?: string; size?: number }) {
   const src = family ? LOGOS[family] : undefined;
   if (!src) return <I.ModelFile size={size} />;
-  return <img src={src} width={size} height={size} alt="" draggable={false} className={family && ROUND.has(family) ? 'logo-round' : undefined} />;
+  return <img src={src} width={size} height={size} alt="" draggable={false} data-family={family} className={family && ROUND.has(family) ? 'logo-round' : undefined} />;
 }

@@ -18,7 +18,7 @@ import { GpuMonitor } from './gpu.ts';
 import { Store, safeId } from './store.ts';
 import { Folders, docsFolder, newFolder, openDocument, openOnTop, pickFile, pickFolder, previewFile, runTool, setUndoDir, undoTurn } from './agent.ts';
 import { stopAllCommands } from './terminal.ts';
-import { findModels, findServer, gpuSummary, modelsIn } from './setup.ts';
+import { findModels, findServer, gpuSummary, loraNear, modelsIn } from './setup.ts';
 import { cancelDownload, catalog, downloadedModel, downloads, initDownloads, isVoiceModel, llamaDir, modelsDir, startModelDownload, startServerDownload, startVoiceDownload, voiceDir, voiceModels } from './download.ts';
 import { stopVoice, transcribe } from './voice.ts';
 import { listChatSummaries, listProjectSummaries, searchChats } from '../src/api/logic.ts';
@@ -416,6 +416,9 @@ function startModel() {
 }
 
 /** «Глаза» модели (mmproj) в той же папке — тогда модель видит картинки. Берём, только если он там один. */
+/** Сила дополнения LoRA: с 1,5 Heretic V2 работал у автора и у нас. */
+const LORA_SCALE = 1.5;
+
 function mmprojNear(model: string): string {
   try {
     const dir = path.dirname(model);
@@ -639,6 +642,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       server,
       model,
       models: findModels(model, server, modelsDir()),
+      lora: cfg.llama.lora?.path ?? null,
       gpu: gpuSummary(),
       ramMb: Math.round(os.totalmem() / 1048576),
       baseContextSize: cfg.llama.contextSize,
@@ -682,6 +686,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       log('Голос:', (e as Error).message);
       return sendJson(res, { error: (e as Error).message }, 500);
     }
+  }
+  // Переключатель «V2»: дополнение LoRA рядом с моделью. Модель перезапускается с ним или без него.
+  if (p === '/api/model/lora' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { on } = JSON.parse(await readBody(req)) as { on: boolean };
+    const lora = on ? loraNear(cfg.llama.model) : undefined;
+    if (on && !lora) return sendJson(res, { error: 'Не нашёл дополнение рядом с моделью.' }, 400);
+    const file = path.join(DATA, 'config.json');
+    let raw: Record<string, unknown> = {};
+    try {
+      raw = JSON.parse(await fsp.readFile(file, 'utf8'));
+    } catch {
+      // файла нет — пишем заново
+    }
+    cfg.llama = { ...cfg.llama, lora: lora ? { path: lora, scale: LORA_SCALE } : undefined };
+    raw = { ...raw, llama: { ...((raw.llama as object) ?? {}), lora: cfg.llama.lora ?? null } };
+    await fsp.writeFile(file, JSON.stringify(raw, null, 2));
+    log(lora ? 'Включаю дополнение: ' + lora : 'Выключаю дополнение');
+    await llama.reconfigure(cfg.llama, cfg.modelName, store.settings.model.contextScale);
+    return sendJson(res, { ok: true });
   }
   if (p === '/api/model/switch' && m === 'POST') {
     if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);

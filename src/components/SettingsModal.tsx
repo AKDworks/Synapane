@@ -281,13 +281,13 @@ export function SettingsModal({
           {shown('look') && (
             <>
               <Section title="Оформление">
-                <Row label="Тема" desc="Пока доступна только тёмная.">
+                <Row label="Тема">
                   <Segmented
                     value={s.ui.theme}
                     options={[
                       { value: 'dark', label: 'Тёмная' },
-                      { value: 'light', label: 'Светлая', disabled: true },
-                      { value: 'system', label: 'Как в системе', disabled: true },
+                      { value: 'light', label: 'Светлая' },
+                      { value: 'system', label: 'Как в системе' },
                     ]}
                     onChange={(v) => set('ui', { theme: v })}
                   />

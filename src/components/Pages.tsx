@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { quantOf } from '../api/logic';
 import * as I from '../icons';
 import { api, type ArtifactSummary, type ChatSummary, type SearchResult, type SetupInfo, type VoiceModel } from '../api';
 import { DownloadRow, FitLabel, VoiceDesc, gb, useDownloads } from './SetupWizard';
@@ -63,6 +64,14 @@ export function SearchModal({
     listRef.current?.querySelector('.search-item.selected')?.scrollIntoView({ block: 'nearest' });
   }, [sel]);
 
+  /** Ниже ещё есть чаты — низ списка мягко растворяется. */
+  const [more, setMore] = useState(false);
+  const checkMore = () => {
+    const el = listRef.current;
+    setMore(!!el && el.scrollHeight - el.scrollTop - el.clientHeight > 4);
+  };
+  useEffect(checkMore, [results]);
+
   const choose = (id?: string) => {
     if (!id) return;
     onOpen(id);
@@ -94,7 +103,7 @@ export function SearchModal({
           />
           <kbd>Esc</kbd>
         </div>
-        <div className="search-list" ref={listRef}>
+        <div className={'search-list' + (more ? ' more' : '')} ref={listRef} onScroll={checkMore}>
           {!q && results.length > 0 && <div className="menu-label">Недавние</div>}
           {results.map((r, i) => (
             <button
@@ -132,7 +141,7 @@ export function ArtifactsPage({ onOpen, onNew }: { onOpen: (a: ArtifactSummary) 
   }, []);
   return (
     <div className="page">
-      <div className="page-inner wide">
+      <div className="page-inner">
         <div className="page-header">
           <h1>Артефакты</h1>
           {!!list?.length && <span className="page-count">{list.length}</span>}
@@ -344,6 +353,18 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
       setBusy(null);
     }
   };
+  /** Переключатель «V2»: модель перезапустится с дополнением или без него. */
+  const toggleLora = async (on: boolean) => {
+    setBusy('lora');
+    setError('');
+    try {
+      await api.setLora(on);
+      onSwitched();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(null);
+    }
+  };
   const pick = async () => {
     setError('');
     try {
@@ -389,7 +410,7 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
                   <span className="setup-choice-text">
                     <span className="setup-choice-title">{m.name}</span>
                     <span className="setup-choice-desc">
-                      {gb(m.sizeMb)} ГБ
+                      {gb(m.sizeMb)} ГБ{quantOf(m.path) && ` · ${quantOf(m.path)}`}
                       <FitLabel name={m.name} sizeMb={m.sizeMb} info={info} />
                     </span>
                   </span>
@@ -400,6 +421,18 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
                   >
                     <I.Folder size={16} />
                   </button>
+                  {current && m.lora && (
+                    <button
+                      className={'models-lora' + (info.lora ? ' on' : '')}
+                      aria-pressed={!!info.lora}
+                      aria-label={info.lora ? 'Выключить V2' : 'Включить V2'}
+                      disabled={!!busy}
+                      onClick={() => toggleLora(!info.lora)}
+                    >
+                      {busy === 'lora' ? <span className="spinner" /> : info.lora ? <I.Check size={13} /> : <I.Plus size={13} />}
+                      V2
+                    </button>
+                  )}
                   {current ? (
                     <span className="models-current">
                       <I.Check size={14} />
@@ -432,7 +465,7 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
                       <>
                         <span className="model-desc">{c.desc}</span>
                         <span className="model-meta">
-                          {gb(c.sizeMb)} ГБ
+                          {gb(c.sizeMb)} ГБ{c.quant && ` · ${c.quant}`}
                           <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
                         </span>
                       </>

@@ -844,7 +844,14 @@ body.col-resizing * {
    кнопки не прыгают, когда текст становится длиннее или появляется полоска голоса */
 .main.empty {
   justify-content: flex-end;
-  padding-bottom: calc(46vh - 40px);
+  padding-bottom: calc(40vh - 60px);
+}
+/* В пустом чате подпись не в блоке с полем, а у нижнего края окна */
+.main.empty > .disclaimer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
 }
 .greeting {
   display: flex;
@@ -880,7 +887,7 @@ body.col-resizing * {
 .composer-box {
   position: relative;
 }
-/* Как в Claude: текст на всю ширину сверху, под ним строка кнопок («+» слева, микрофон и отправка справа) */
+/* Текст на всю ширину сверху, под ним строка кнопок («+» слева, микрофон и отправка справа) */
 .composer-input {
   padding: 0 4px;
 }
@@ -913,7 +920,7 @@ body.col-resizing * {
 .composer-spacer {
   flex: 1;
 }
-/* Кнопки справа в поле ввода (как в Claude): «отправить» ↵ или «стоп» ■, и микрофон.
+/* Кнопки справа в поле ввода: «отправить» ↵ или «стоп» ■, и микрофон.
    Тихие — без заливки; «отправить» становится ярким, когда есть что отправлять. */
 .ctl-btn {
   color: var(--text-muted);
@@ -1235,7 +1242,7 @@ body.col-resizing * {
   font-weight: 600;
   color: var(--text-primary);
 }
-/* Как у Claude: «Использовано: N %» слева, «сколько / из скольки» справа */
+/* «Использовано: N %» слева, «сколько / из скольки» справа */
 .ctx-sub {
   display: flex;
   align-items: baseline;
@@ -1598,11 +1605,33 @@ body.col-resizing * {
   border-radius: var(--radius-full);
   transition: width var(--dur-slow) linear;
 }
-/* Проценты под полоской загрузки */
+/* Экран загрузки: полоска шире, под ней одной строкой этап и проценты */
+.loading-box {
+  width: min(380px, calc(100vw - 48px));
+  margin-top: var(--space-5);
+}
+.loading-box .progress {
+  width: 100%;
+  height: 6px;
+  margin-top: 0;
+}
+.loading-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: 10px;
+}
+.loading-screen .loading-row p {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
 .loading-percent {
-  margin-top: var(--space-2);
-  font-family: var(--font-ui);
-  font-size: var(--text-xs);
+  flex-shrink: 0;
+  font-size: var(--text-sm);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -1780,8 +1809,9 @@ mark {
   overflow-y: auto;
   scrollbar-gutter: stable both-edges;
 }
+/* Все страницы одной ширины: при переходе между ними заголовок и края не прыгают */
 .page-inner {
-  max-width: 860px;
+  max-width: 960px;
   margin: 0 auto;
   padding: 40px var(--space-5);
   animation: fade-up var(--dur-slow) var(--ease);
@@ -2198,9 +2228,6 @@ mark {
 .models-add {
   align-self: flex-start;
 }
-.page-inner.wide {
-  max-width: 1200px;
-}
 .page-count {
   font-size: var(--text-sm);
   color: var(--text-muted);
@@ -2484,7 +2511,7 @@ mark {
   position: relative;
   animation: pop var(--dur-med) var(--ease);
 }
-/* Шапка через всё окно: заголовок, крестик и линия под ними (как у Claude) */
+/* Шапка через всё окно цвета боковой панели: вместе с меню слева — рамка вокруг содержимого */
 .set-head {
   grid-column: 1 / -1;
   display: flex;
@@ -2492,6 +2519,7 @@ mark {
   justify-content: space-between;
   height: 56px;
   padding: 0 12px 0 20px;
+  background: var(--bg-sidebar);
   border-bottom: 1px solid var(--border);
 }
 .set-head h2 {
@@ -2886,7 +2914,7 @@ html[data-chat-width='wide'] {
   }
 }
 
-/* Меню проекта под полем ввода (как меню папок в Claude Code) */
+/* Меню проекта под полем ввода */
 .pmenu {
   display: flex;
   flex-direction: column;
@@ -2994,7 +3022,7 @@ html[data-chat-width='wide'] {
   color: var(--text-primary);
 }
 
-/* Время сообщения — видно при наведении (как в Claude) */
+/* Время сообщения — видно при наведении */
 .msg-time {
   display: inline-flex;
   align-items: center;
@@ -3198,7 +3226,7 @@ html[data-chat-width='wide'] {
   margin-top: var(--space-2);
 }
 .tool-row {
-  /* Как у Claude: без подложки, ровно по левому и правому краю текста ответа */
+  /* Без подложки, ровно по левому и правому краю текста ответа */
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -3942,7 +3970,7 @@ button.compact-line:hover {
   color: var(--accent);
 }
 
-/* ---------- Боковая панель: проекты (рабочие папки) и их чаты, как в Claude Code ---------- */
+/* ---------- Боковая панель: проекты (рабочие папки) и их чаты ---------- */
 .chat-section {
   margin-top: var(--space-4);
 }
@@ -4624,4 +4652,122 @@ img.logo-round {
 /* Раскрытая свёрнутая строка («Прочитал 3 файла»): подробные строки с отступом */
 .tool-batch {
   padding-left: 22px;
+}
+
+/* Варианты ответа: ‹ 1 / 2 › */
+.msg-versions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.msg-versions .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.msg-versions-count {
+  min-width: 34px;
+  text-align: center;
+}
+
+/* «V2» у включённой модели с дополнением: плашка, при включении подсвечена акцентом */
+.models-lora {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+}
+.models-lora:not(:disabled):hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.models-lora.on {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
+}
+.models-lora .spinner {
+  width: 12px;
+  height: 12px;
+}
+
+/* ---------- Светлая тема: то, что одними переменными не решить ---------- */
+/* Светлые логотипы на светлом фоне не видны: темнее */
+[data-theme='light'] img[data-family='gemma'] {
+  filter: brightness(0.55) saturate(1.8);
+}
+[data-theme='light'] img[data-family='liquid'] {
+  filter: invert(0.88);
+}
+/* Карточки моделей — белые с тонкой рамкой, как поле ввода */
+[data-theme='light'] .setup-dl:not(.current) {
+  background: var(--bg-composer);
+  border-color: var(--border);
+}
+[data-theme='light'] .setup-choice:not(.active) {
+  background: var(--bg-composer);
+  border-color: var(--border);
+}
+
+/* Подсказки под полем ввода в новом чате. При наведении и нажатии меняются только цвета:
+   размеры и положение стоят, ничего не дёргается */
+.starters {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: var(--space-4);
+  animation: fade-in var(--dur-slow) var(--ease) 80ms backwards;
+}
+.starter {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px 0 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+.starter svg {
+  color: var(--text-muted);
+  transition: color var(--dur-fast) var(--ease);
+}
+.starter:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.starter:hover svg {
+  color: var(--accent);
+}
+.starter:active {
+  background: var(--bg-active);
+}
+
+/* Поиск: ниже есть ещё чаты — последняя строка растворяется, а не обрезается краем */
+.search-list.more {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 40px), transparent);
+}
+
+/* Плавная смена темы */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.35s;
+  animation-timing-function: ease;
 }

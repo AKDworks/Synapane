@@ -1,4 +1,4 @@
-import type { ApiMessage, AttachedFile, ChatSummary, StoredMessage } from './api';
+import type { ApiMessage, AttachedFile, ChatSummary, MessageVersion, StoredChat, StoredMessage } from './api';
 import { agentApiMessages, agentChars } from './agent';
 import { MAX_DOC_BYTES, isDocx, isPdf, readDocx, readPdf } from './documents';
 
@@ -327,4 +327,41 @@ export function listTime(t: number, now = Date.now()): string {
 /** Полная дата для подсказки: «11 декабря 2026 г., 00:10» */
 export function fullTime(t: number): string {
   return new Date(t).toLocaleString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+/** Показать другой вариант ответа: показанный уходит в versions, выбранный встаёт на его место. */
+export function switchVersion(m: StoredMessage, j: number): StoredMessage {
+  const all = allVersions(m);
+  if (j < 0 || j >= all.length) return m;
+  const next = all[j];
+  return { ...next, versions: all.filter((_, i) => i !== j), versionIdx: j };
+}
+
+/** Все варианты ответа по порядку, включая показанный. */
+export function allVersions(m: StoredMessage): MessageVersion[] {
+  const { versions = [], versionIdx = versions.length, draftCalls: _, ...cur } = m;
+  const all = [...versions];
+  all.splice(versionIdx, 0, cur);
+  return all;
+}
+
+/** Чат одним текстом Markdown: чтобы сохранить или переслать. */
+export function chatToMarkdown(c: StoredChat): string {
+  const out = ['# ' + c.title, ''];
+  for (const m of c.messages) {
+    out.push(m.role === 'user' ? '## Вы' : '## Модель', '');
+    const text = [...(m.steps ?? []).map((s) => s.content), m.content].map((s) => s?.trim()).filter(Boolean).join('\n\n');
+    if (text) out.push(text, '');
+    if (m.files?.length) out.push(m.files.map((f) => 'Файл: ' + f.name).join('\n'), '');
+  }
+  return out.join('\n');
+}
+
+/** Отдать файл в «Загрузки» браузера. */
+export function saveFile(name: string, blob: Blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

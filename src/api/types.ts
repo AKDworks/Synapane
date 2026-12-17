@@ -123,8 +123,14 @@ export interface StoredMessage {
   steps?: AgentStep[];
   /** Вызовы, которые модель пишет прямо сейчас (только на экране, не сохраняются). */
   draftCalls?: ToolRun[];
+  /** Другие варианты этого ответа («Повторить ответ»): все, кроме показанного. */
+  versions?: MessageVersion[];
+  /** Номер показанного варианта среди всех, с нуля. */
+  versionIdx?: number;
   createdAt: number;
 }
+
+export type MessageVersion = Omit<StoredMessage, 'versions' | 'versionIdx' | 'draftCalls'>;
 
 // ---------- Рабочая папка (режим агента) ----------
 
@@ -206,6 +212,8 @@ export interface StoredChat {
   folder?: string;
   /** Сжатый контекст: сообщения до upTo (включительно) модель видит только пересказом. */
   compact?: ChatCompact;
+  /** Закреплён вверху списка чатов. */
+  pinned?: boolean;
   createdAt: number;
   updatedAt: number;
   messages: StoredMessage[];
@@ -218,11 +226,12 @@ export interface ChatSummary {
   projectId?: string;
   /** Рабочая папка чата (по ней старые чаты попадают в проект этой папки). */
   folder?: string;
+  pinned?: boolean;
 }
 
 // ---------- Проекты (папка projects/ на диске) ----------
 
-/** Проект — рабочая папка и чаты в ней (как в Claude Code), плюс общие инструкции и файлы для модели. */
+/** Проект — рабочая папка и чаты в ней, плюс общие инструкции и файлы для модели. */
 export interface Project {
   id: string;
   name: string;
@@ -316,7 +325,7 @@ export const DEFAULT_SETTINGS: Settings = {
     openIn: 'browser',
   },
   chat: { reasoning: 'max', temperature: 0.7, maxTokens: 0, autoCompact: true },
-  model: { contextScale: 1, setupDone: false },
+  model: { contextScale: 4, setupDone: false },
   agent: { mode: 'auto' },
 };
 
@@ -392,6 +401,8 @@ export interface SetupModel {
   sizeMb: number;
   /** Предел памяти модели в токенах (из файла); нет — неизвестен. */
   maxContext?: number;
+  /** Дополнение LoRA рядом с моделью (например, V2 для Heretic): его можно включить. */
+  lora?: string;
 }
 
 /** Проверенная модель, которую можно скачать прямо в мастере. */
@@ -407,6 +418,8 @@ export interface CatalogModel {
   sizeMb: number;
   /** Уже скачана — путь к файлу модели. */
   path?: string;
+  /** Квантование: Q4_K_M, IQ3_M… */
+  quant?: string;
 }
 
 /** Модель распознавания речи для голосового ввода (работает на процессоре). */
@@ -444,6 +457,8 @@ export interface SetupInfo {
   model: string | null;
   /** Модели .gguf рядом с выбранной и в обычных местах. */
   models: SetupModel[];
+  /** Включённое дополнение LoRA; null — без него. */
+  lora: string | null;
   /** Видеокарта; null — не NVIDIA или nvidia-smi нет. */
   gpu: { name: string; totalMb: number } | null;
   /** Оперативная память, МБ: туда уходит часть модели, не влезшая в видеокарту. */
@@ -526,6 +541,8 @@ export interface SynapaneApi {
   cancelDownload(id: string): Promise<void>;
   /** Страница «Модели»: включить другую модель (она перезапустится). */
   switchModel(model: string): Promise<void>;
+  /** Включить или выключить дополнение LoRA у текущей модели. */
+  setLora(on: boolean): Promise<void>;
   /** Показать файл модели в Проводнике. */
   revealModel(model: string): Promise<void>;
   /** Модели для голосового ввода (скачиваются тем же startDownload). */

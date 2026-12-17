@@ -57,7 +57,13 @@ setInterval(sampleGpu, 2000);
 // ---------- Первоначальная настройка (заглушка: выдуманные пути и модели) ----------
 const MOCK_MODELS_DIR = 'C:\\llama.cpp\\models';
 const MOCK_MODELS: SetupModel[] = [
-  { path: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-IQ3_M.gguf', name: 'Qwen4 35B A3B', sizeMb: 14_850, maxContext: 262_144 },
+  {
+    path: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-Heretic-IQ3_M.gguf',
+    name: 'Qwen4 35B A3B Heretic',
+    sizeMb: 26_454,
+    maxContext: 262_144,
+    lora: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-Heretic-V2-DenseOnly.gguf',
+  },
   { path: MOCK_MODELS_DIR + '\\Qwen4-14B-Q4_K_M.gguf', name: 'Qwen4 14B', sizeMb: 8_700, maxContext: 262_144 },
   { path: MOCK_MODELS_DIR + '\\Gemma-3-12B-it-Q4_K_M.gguf', name: 'Gemma 3 12B it', sizeMb: 7_300, maxContext: 131_072 },
   { path: MOCK_MODELS_DIR + '\\Qwen4-4B-Q8_0.gguf', name: 'Qwen4 4B', sizeMb: 4_100, maxContext: 32_768 },
@@ -65,16 +71,17 @@ const MOCK_MODELS: SetupModel[] = [
 /** ?fresh — мастер как на новом компьютере: ни llama-server, ни моделей (проверить скачивание). */
 const fresh = new URLSearchParams(window.location.search).has('fresh');
 const MOCK_CATALOG: CatalogModel[] = [
-  { id: 'qwen3.5-4b', name: 'Qwen3.5 4B', family: 'qwen', desc: 'Компактная модель для простых задач', sizeMb: 2614, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-4B' },
-  { id: 'qwen3.5-9b', name: 'Qwen3.5 9B', family: 'qwen', desc: 'Сбалансированная модель на каждый день', sizeMb: 5417, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-9B' },
-  { id: 'qwen3.8-27b', name: 'Qwen3.8 27B', family: 'qwen', desc: 'Глубокие рассуждения, умеренная скорость', sizeMb: 15797, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.8-27B' },
-  { id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', family: 'qwen', desc: 'Флагман линейки Qwen', sizeMb: 33555, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen4-35B-A3B' },
-  { id: 'gemma-4-e4b', name: 'Gemma 4 E4B', family: 'gemma', desc: 'Компактная и отзывчивая', sizeMb: 4747, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-E4B' },
-  { id: 'gemma-4-12b', name: 'Gemma 4 12B', family: 'gemma', desc: 'Высокое качество при умеренных требованиях', sizeMb: 6792, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-12b' },
-  { id: 'gemma-4-26b-a4b', name: 'Gemma 4 26B A4B', family: 'gemma', desc: 'Высокое качество на высокой скорости', sizeMb: 16162, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-26B-A4B' },
-  { id: 'nemotron-3.5-bolt-e4b', name: 'Nemotron 3.5 Bolt E4B', family: 'nvidia', desc: 'Компактная модель от NVIDIA', sizeMb: 4826, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Nemotron-3.5-Bolt' },
-  { id: 'lfm2.5-24b-a2b', name: 'LFM2.5 24B A2B', family: 'liquid', desc: 'Максимальная скорость, работает только с текстом', sizeMb: 14188, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=LFM2.5-24B-A2B' },
-  { id: 'glm-4.7-flash', name: 'GLM-4.7-Flash 30B A3B', family: 'zhipu', desc: 'Сильна в коде и работе с инструментами, только текст', sizeMb: 16709, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=GLM-4.7-Flash' },
+  { id: 'qwen3.5-4b', quant: 'Q4_K_M', name: 'Qwen3.5 4B', family: 'qwen', desc: 'Компактная модель для простых задач', sizeMb: 2614, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-4B' },
+  { id: 'qwen3.5-9b', quant: 'Q4_K_M', name: 'Qwen3.5 9B', family: 'qwen', desc: 'Сбалансированная модель на каждый день', sizeMb: 5417, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-9B' },
+  { id: 'qwen3.8-27b', quant: 'Q4_K_M', name: 'Qwen3.8 27B', family: 'qwen', desc: 'Глубокие рассуждения, умеренная скорость', sizeMb: 15797, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.8-27B' },
+  { id: 'qwen4-35b-a3b', quant: 'Q4_K_M', name: 'Qwen4 35B A3B', family: 'qwen', desc: 'Флагман линейки Qwen', sizeMb: 33555, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen4-35B-A3B' },
+  { id: 'qwen4-35b-a3b-heretic', quant: 'IQ3_M', name: 'Qwen4 35B A3B Heretic', family: 'qwen', desc: 'Флагман Qwen без цензуры', sizeMb: 26454, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen4-35B-A3B-Heretic' },
+  { id: 'gemma-4-e4b', quant: 'Q4_K_M', name: 'Gemma 4 E4B', family: 'gemma', desc: 'Компактная и отзывчивая', sizeMb: 4747, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-E4B' },
+  { id: 'gemma-4-12b', quant: 'Q4_K_M', name: 'Gemma 4 12B', family: 'gemma', desc: 'Высокое качество при умеренных требованиях', sizeMb: 6792, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-12b' },
+  { id: 'gemma-4-26b-a4b', quant: 'Q4_K_M', name: 'Gemma 4 26B A4B', family: 'gemma', desc: 'Высокое качество на высокой скорости', sizeMb: 16162, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-26B-A4B' },
+  { id: 'nemotron-3.5-bolt-e4b', quant: 'Q4_K_XL', name: 'Nemotron 3.5 Bolt E4B', family: 'nvidia', desc: 'Компактная модель от NVIDIA', sizeMb: 4826, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Nemotron-3.5-Bolt' },
+  { id: 'lfm2.5-24b-a2b', quant: 'Q4_K_XL', name: 'LFM2.5 24B A2B', family: 'liquid', desc: 'Максимальная скорость, работает только с текстом', sizeMb: 14188, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=LFM2.5-24B-A2B' },
+  { id: 'glm-4.7-flash', quant: 'Q4_K_XL', name: 'GLM-4.7-Flash 30B A3B', family: 'zhipu', desc: 'Сильна в коде и работе с инструментами, только текст', sizeMb: 16709, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=GLM-4.7-Flash' },
 ];
 /** Заглушка скачивания: полоска идёт около 8 секунд. */
 /** Модели для голоса (как на сервере); скачанных в заглушке сначала нет. */
@@ -112,6 +119,7 @@ function mockDownload(id: string) {
 let mockModelName = MOCK_MODELS[0].name;
 /** Включённая модель (страница «Модели»). */
 let mockCurrent: string | null = fresh ? null : MOCK_MODELS[0].path;
+let mockLora: string | null = null;
 /** Настройку прошли — в этой вкладке больше не показываем (перезагрузка страницы её не сбрасывает). */
 const setupDone = () => sessionStorage.getItem('mock-setup-done') === '1' || new URLSearchParams(window.location.search).has('skip-setup');
 
@@ -529,6 +537,7 @@ export const mockApi: SynapaneApi = {
       openIn: settings.ui.openIn,
       server: fresh && mockJobs.get('server')?.state !== 'done' ? null : 'C:\\llama.cpp\\llama-server.exe',
       model: mockCurrent,
+      lora: mockLora,
       models: fresh ? MOCK_MODELS.filter((m) => m.path.includes('Synapane')) : MOCK_MODELS,
       gpu: { name: 'NVIDIA GeForce RTX 4070', totalMb: GPU_TOTAL },
       ramMb: 32768,
@@ -546,7 +555,13 @@ export const mockApi: SynapaneApi = {
   async switchModel(model) {
     await delay(300);
     mockCurrent = model;
+    mockLora = null;
     mockModelName = MOCK_MODELS.find((m) => m.path === model)?.name ?? model;
+    startedAt = Date.now();
+  },
+  async setLora(on) {
+    await delay(300);
+    mockLora = on ? MOCK_MODELS.find((m) => m.path === mockCurrent)?.lora ?? null : null;
     startedAt = Date.now();
   },
   async revealModel(model) {

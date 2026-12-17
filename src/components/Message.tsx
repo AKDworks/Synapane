@@ -24,6 +24,8 @@ interface Props {
   /** Модель сейчас отвечает — править и повторять нельзя. */
   busy: boolean;
   onRegenerate: () => void;
+  /** Показать другой вариант ответа. */
+  onVersion: (j: number) => void;
   onEdit: (text: string) => void;
   /** «Откатить изменения» файлов этого ответа агента. */
   onUndo: () => void;
@@ -133,7 +135,7 @@ function TimeAgo({ t }: { t: number }) {
   );
 }
 
-export const Message = memo(function Message({ message: m, live, onOpenImage, isLast, busy, onRegenerate, onEdit, onUndo }: Props) {
+export const Message = memo(function Message({ message: m, live, onOpenImage, isLast, busy, onRegenerate, onVersion, onEdit, onUndo }: Props) {
   const [editing, setEditing] = useState(false);
   // Агент в этом ответе что-то записал, изменил, удалил или переименовал — это можно откатить
   const changedFiles = !!m.steps?.some((s) => s.calls.some((c) => WRITE_TOOLS.has(c.name) && c.status === 'done'));
@@ -229,6 +231,29 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
             <button className="icon-btn small" aria-label="Повторить ответ" onClick={onRegenerate}>
               <I.Retry size={16} />
             </button>
+          )}
+          {isLast && !!m.versions?.length && (
+            <span className="msg-versions">
+              <button
+                className="icon-btn small"
+                aria-label="Предыдущий вариант"
+                disabled={busy || (m.versionIdx ?? 0) === 0}
+                onClick={() => onVersion((m.versionIdx ?? 0) - 1)}
+              >
+                <I.Prev size={14} />
+              </button>
+              <span className="msg-versions-count">
+                {(m.versionIdx ?? 0) + 1} / {m.versions.length + 1}
+              </span>
+              <button
+                className="icon-btn small"
+                aria-label="Следующий вариант"
+                disabled={busy || (m.versionIdx ?? 0) === m.versions.length}
+                onClick={() => onVersion((m.versionIdx ?? 0) + 1)}
+              >
+                <I.Next size={14} />
+              </button>
+            </span>
           )}
           {changedFiles && !m.undone && !busy && (
             // С подписью: значок «повторить» рядом тоже круглый — без слова их легко спутать

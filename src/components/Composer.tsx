@@ -187,7 +187,7 @@ function useDictation(onText: (t: string) => void, onError: (t: string) => void)
 type Levels = { list: number[]; at: number };
 
 /**
- * Полоска громкости, как в Claude: редкие столбики плавно едут справа налево, тишина — точки.
+ * Полоска громкости: редкие столбики плавно едут справа налево, тишина — точки.
  * Новый столбик выезжает из-за правого края, старые тают у левого. Цвет — из CSS (color).
  */
 function Waveform({ levels, active }: { levels: { current: Levels }; active: boolean }) {
@@ -308,6 +308,8 @@ function VoiceMic({
 }
 
 interface Props {
+  /** Подставить текст в поле (подсказки на пустом экране); n меняется при каждом нажатии. */
+  prefill?: { text: string; n: number };
   images: string[];
   files: AttachedFile[];
   onAddFiles: (files: File[]) => void;
@@ -442,7 +444,7 @@ function ModelList({ current, locked, onPick }: { current: string; locked?: bool
   );
 }
 
-/** Меню проекта — как в Claude Code: недавние проекты (папки), «Открыть папку», «Начать с нуля». */
+/** Меню проекта: недавние проекты (папки), «Открыть папку», «Начать с нуля». */
 function ProjectMenu({
   projects,
   current,
@@ -601,6 +603,17 @@ export function Composer(p: Props) {
     });
     el?.focus();
   };
+  // Подсказка с пустого экрана: текст в поле, курсор в конец — дописать своё
+  useEffect(() => {
+    if (!p.prefill) return;
+    setText(p.prefill.text);
+    requestAnimationFrame(() => {
+      const el = ta.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  }, [p.prefill]);
   const dict = useDictation(insertText, p.onError);
   const dictating = dict.state !== 'idle';
   // Запись закончилась — курсор обратно в поле, к вставленному тексту
@@ -835,7 +848,7 @@ export function Composer(p: Props) {
               ))}
             </div>
           )}
-          {/* Как в Claude: сверху текст на всю ширину, снизу строка кнопок */}
+          {/* Сверху текст на всю ширину, снизу строка кнопок */}
           <div className="composer-input">
             {/* Голос: уже написанное и распознанное по ходу речи (курсивом); пока ничего — «Слушаю…» */}
             {dictating && (
