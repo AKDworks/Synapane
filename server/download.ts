@@ -2,6 +2,7 @@
  * Скачивание в мастере настройки: llama.cpp (официальная сборка с GitHub) и проверенные модели (Hugging Face).
  * Всё ложится в data/: llama.cpp — в data/llama.cpp, модели — каждая в свою папку data/models/<id>.
  * Качаем в файл .part и продолжаем с того же места, если загрузку остановили или оборвалась сеть.
+ * Большие файлы — в несколько потоков: Hugging Face ограничивает скорость одного соединения.
  */
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -68,11 +69,111 @@ export function initDownloads(data: string) {
 
 const MB = 1048576;
 
-/** Скачать url в file. Есть file.part — докачиваем с того места. onBytes — сколько байт пришло с прошлого раза. */
+/** Сколько потоков качают один файл и на какие куски он режется. */
+const THREADS = 8;
+const PIECE = 64 * MB;
+/** Кусок файла: от start до end включительно, скачано до pos. */
+interface Piece {
+  start: number;
+  end: number;
+  pos: number;
+}
+/** Что скачано у многопоточной загрузки: лежит рядом с .part, чтобы продолжить после остановки. */
+const mapFile = (file: string) => file + '.part.json';
+function readMap(file: string): { total: number; pieces: Piece[] } | null {
+  try {
+    return JSON.parse(fs.readFileSync(mapFile(file), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Скачать url в file. Есть file.part — докачиваем с того места. onBytes — сколько байт пришло с прошлого раза.
+ * Сервер умеет отдавать файл частями, а файл большой — качаем в несколько потоков, иначе одним.
+ */
 async function fetchTo(url: string, file: string, signal: AbortSignal, onBytes: (n: number) => void) {
   if (fs.existsSync(file)) return;
-  const part = file + '.part';
   await fsp.mkdir(path.dirname(file), { recursive: true });
+  // Узнаём размер и умеет ли сервер отдавать куски; заодно берём адрес после переадресаций
+  const probe = await fetch(url, { headers: { 'user-agent': 'Synapane', range: 'bytes=0-0' }, signal });
+  await probe.body?.cancel().catch(() => {});
+  const total = Number(/\/(\d+)$/.exec(probe.headers.get('content-range') ?? '')?.[1]);
+  if (probe.status === 206 && total > PIECE * 2) return fetchParallel(url, probe.url || url, file, total, signal, onBytes);
+  return fetchSingle(url, file, signal, onBytes);
+}
+
+/** Несколько потоков: каждый берёт следующий недокачанный кусок и пишет его на своё место в .part. */
+async function fetchParallel(origin: string, url: string, file: string, total: number, signal: AbortSignal, onBytes: (n: number) => void) {
+  const part = file + '.part';
+  let map = readMap(file);
+  if (!map || map.total !== total || !fs.existsSync(part)) {
+    // Начало могло остаться от загрузки одним потоком — его не качаем заново
+    const have = !map && fs.existsSync(part) ? Math.min(fs.statSync(part).size, total) : 0;
+    if (!fs.existsSync(part) || map) await fsp.writeFile(part, '');
+    const pieces: Piece[] = [];
+    if (have) pieces.push({ start: 0, end: have - 1, pos: have });
+    for (let s = have; s < total; s += PIECE) pieces.push({ start: s, end: Math.min(s + PIECE, total) - 1, pos: s });
+    map = { total, pieces };
+  }
+  const saveMap = () => fsp.writeFile(mapFile(file), JSON.stringify(map)).catch(() => {});
+  await saveMap();
+  const fd = await fsp.open(part, 'r+');
+  // Ошибка одного потока останавливает остальные
+  const stop = new AbortController();
+  const onAbort = () => stop.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  const saver = setInterval(saveMap, 2000);
+  const queue = map.pieces.filter((p) => p.pos <= p.end);
+
+  const worker = async () => {
+    for (let p = queue.shift(); p; p = queue.shift()) {
+      // Сеть оборвалась посреди куска — пробуем ещё пару раз с того же места
+      for (let attempt = 0; p.pos <= p.end; attempt++) {
+        try {
+          const res = await fetch(url, { headers: { 'user-agent': 'Synapane', range: `bytes=${p.pos}-${p.end}` }, signal: stop.signal });
+          if (res.status !== 206 || !res.body) throw new Error(`сервер ответил ${res.status}`);
+          for await (const chunk of Readable.fromWeb(res.body as import('node:stream/web').ReadableStream) as AsyncIterable<Buffer>) {
+            const len = Math.min(chunk.length, p.end - p.pos + 1);
+            await fd.write(chunk, 0, len, p.pos);
+            p.pos += len;
+            onBytes(len);
+          }
+        } catch (e) {
+          if (stop.signal.aborted || attempt >= 3) throw e;
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+          // Ссылка на хранилище Hugging Face временная — могла истечь, берём свежую
+          try {
+            const r = await fetch(origin, { headers: { 'user-agent': 'Synapane', range: 'bytes=0-0' }, signal: stop.signal });
+            await r.body?.cancel().catch(() => {});
+            if (r.status === 206 && r.url) url = r.url;
+          } catch {
+            // попробуем со старой
+          }
+        }
+      }
+    }
+  };
+  // Ждём все потоки до конца, даже если один упал: файл закрываем, только когда в него никто не пишет
+  const results = await Promise.allSettled(Array.from({ length: THREADS }, () => worker().catch((e) => (stop.abort(), Promise.reject(e)))));
+  clearInterval(saver);
+  signal.removeEventListener('abort', onAbort);
+  await fd.close();
+  await saveMap();
+  const errors = results.flatMap((r) => (r.status === 'rejected' ? [r.reason as Error] : []));
+  if (errors.length) throw errors.find((e) => e?.name !== 'AbortError') ?? errors[0];
+  await fsp.rename(part, file);
+  await fsp.rm(mapFile(file), { force: true });
+}
+
+/** Одним потоком: для маленьких файлов и серверов, которые не отдают файл частями. */
+async function fetchSingle(url: string, file: string, signal: AbortSignal, onBytes: (n: number) => void) {
+  const part = file + '.part';
+  if (readMap(file)) {
+    // Остался .part от многопоточной загрузки — одним потоком его не продолжить
+    await fsp.rm(part, { force: true });
+    await fsp.rm(mapFile(file), { force: true });
+  }
   let have = fs.existsSync(part) ? fs.statSync(part).size : 0;
   const res = await fetch(url, { headers: { 'user-agent': 'Synapane', ...(have ? { range: `bytes=${have}-` } : {}) }, signal });
   if (res.status === 416) {
@@ -101,6 +202,9 @@ async function fetchTo(url: string, file: string, signal: AbortSignal, onBytes: 
 /** Сколько уже лежит на диске (готовые файлы и куски .part) — чтобы полоска продолжалась, а не начиналась с нуля. */
 function already(file: string): number {
   if (fs.existsSync(file)) return fs.statSync(file).size;
+  // Многопоточная загрузка: .part уже полного размера, скачанное — по кускам
+  const map = readMap(file);
+  if (map) return map.pieces.reduce((s, p) => s + (p.pos - p.start), 0);
   if (fs.existsSync(file + '.part')) return fs.statSync(file + '.part').size;
   return 0;
 }

@@ -4610,9 +4610,45 @@ img.logo-round {
   color: var(--text-secondary);
   font-size: var(--text-sm);
 }
-.queued-item > svg {
+/* Ждёт своей очереди: три точки мягко загораются по очереди */
+.queued-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   flex-shrink: 0;
-  color: var(--text-muted);
+  height: 16px;
+}
+.queued-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.25;
+  animation: queued-dot 1.4s ease-in-out infinite;
+}
+.queued-dots i:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.queued-dots i:nth-child(3) {
+  animation-delay: 0.4s;
+}
+@keyframes queued-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .queued-dots i {
+    animation: none;
+    opacity: 0.6;
+  }
 }
 .queued-text {
   flex: 1;
@@ -4621,17 +4657,9 @@ img.logo-round {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Сообщение агенту по ходу работы — как своё сообщение, только меньше */
+/* Написали агенту по ходу работы: выглядит как обычное сообщение пользователя */
 .agent-note {
-  margin: 8px 0 4px auto;
-  max-width: 80%;
-  width: fit-content;
-  padding: 8px 12px;
-  border-radius: var(--radius-lg);
-  background: var(--bg-user-msg);
-  color: var(--text-primary);
-  font-size: var(--text-sm);
-  white-space: pre-wrap;
+  margin: var(--space-4) 0;
 }
 /* «Откатить» под ответом агента: тихая кнопка с подписью, высотой как значки рядом */
 .msg-undo {
@@ -4770,4 +4798,22 @@ img.logo-round {
 ::view-transition-new(root) {
   animation-duration: 0.35s;
   animation-timing-function: ease;
+}
+
+/* Окно при запуске: список моделей */
+.start-models {
+  max-height: min(50vh, 420px);
+  overflow-y: auto;
+  margin-bottom: var(--space-4);
+}
+.start-skip {
+  margin-right: auto;
+}
+/* Экран запуска: выбор модели под логотипом */
+.start-card {
+  width: min(480px, calc(100vw - 48px));
+  margin-top: var(--space-5);
+}
+.start-card .modal-actions {
+  margin-top: 0;
 }

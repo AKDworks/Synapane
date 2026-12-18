@@ -38,8 +38,10 @@ let loadingMs = LOADING_MS;
 const GPU_TOTAL = 12288;
 const GPU_MODEL = 7577;
 const GPU_OTHER = 900;
-/** Модель выгружена кнопкой «Освободить». */
-let asleep = false;
+/** Модель выгружена кнопкой «Освободить» или ещё не загружалась с запуска. */
+let asleep = true;
+/** Synapane только запустился: модель ждёт выбора в окне запуска. */
+let idleStart = true;
 /** До какого времени модель «пишет ответ» — видеокарта нагружена. */
 let busyUntil = 0;
 const gpuLoad: number[] = [];
@@ -126,6 +128,7 @@ const setupDone = () => sessionStorage.getItem('mock-setup-done') === '1' || new
 const wakeMock = () => {
   if (!asleep) return;
   asleep = false;
+  idleStart = false;
   startedAt = Date.now();
   loadingMs = 2500;
 };
@@ -513,6 +516,7 @@ export const mockApi: SynapaneApi = {
       };
     }
     if (!setupDone()) return { state: 'setup' };
+    if (idleStart && asleep) return { state: 'ready', model: mockModelName, contextSize: 8192 * settings.model.contextScale, baseContextSize: 8192, asleep: true, idle: true };
     const elapsed = Date.now() - startedAt;
     if (elapsed < loadingMs) {
       const progress = elapsed / loadingMs;
@@ -557,6 +561,8 @@ export const mockApi: SynapaneApi = {
     mockCurrent = model;
     mockLora = null;
     mockModelName = MOCK_MODELS.find((m) => m.path === model)?.name ?? model;
+    asleep = false;
+    idleStart = false;
     startedAt = Date.now();
   },
   async setLora(on) {

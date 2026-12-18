@@ -30,7 +30,7 @@ if (!process.argv.includes('--wait-only')) {
     stdio: 'ignore',
   }).unref();
 }
-console.log('Открыл Edge. Нажми «Установить приложение» в адресной строке и подтверди. Жду до 5 минут…');
+console.log('Открыл Edge. Нажмите «Установить приложение» в адресной строке и подтвердите. Жду до 5 минут…');
 
 const until = Date.now() + 5 * 60_000;
 while (Date.now() < until) {

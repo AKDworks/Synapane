@@ -33,6 +33,7 @@ import { Sidebar, type View } from './components/Sidebar';
 import { Message, type LiveInfo } from './components/Message';
 import { Composer } from './components/Composer';
 import { Starters } from './components/Starters';
+import { StartScreen } from './components/StartModal';
 import { Logo } from './components/Logo';
 import {
   ConfirmModal,
@@ -51,8 +52,8 @@ import { ArtifactContext, ArtifactView, SidePanel, SiteView, type OpenArtifactRe
 import { DocPreviewView, type DocView } from './components/DocPreview';
 import { ChatActions, type ChatResult } from './components/Activity';
 import type { Artifact } from './artifacts';
-import { artifactKey, extractArtifacts, latestArtifact, lineageVersions, resolveArtifacts } from './artifacts';
-import { ARTIFACT_RULES, agentRules, currentArtifactNote, identityNote } from './prompts';
+import { artifactKey, extractArtifacts, latestArtifact, lineageVersions, looksLikeRewrite, resolveArtifacts } from './artifacts';
+import { ARTIFACT_RULES, EDIT_PREFILL, NO_REWRITE_NOTE, agentRules, currentArtifactNote, identityNote } from './prompts';
 import type { ArtifactSummary } from './api';
 import {
   contextBreakdown,
@@ -90,6 +91,9 @@ function useNarrow(query = '(max-width: 760px)') {
 }
 
 /** Предел размышлений для llama-server: когда кончится, модель коротко закругляется и отвечает. */
+/** Пользователь сам просит сделать артефакт заново: тогда переписывать можно. */
+const REWRITE_WANTED = /заново|с нуля|перепиши|переделай\s+(всё|все|полностью)|полностью\s+передел/i;
+
 function reasoningBudget(level: ReasoningLevel) {
   const budget = REASONING_LEVELS.find((l) => l.id === level)?.budget ?? -1;
   if (budget <= 0) return {};
@@ -109,6 +113,12 @@ type PaneTab = PaneTabInput & { id: string };
 
 export default function App() {
   const [status, setStatus] = useState<ModelStatus>({ state: 'loading' });
+  // При запуске спрашиваем, с какой моделью работать (один раз за запуск окна, F5 не повторяет)
+  const [startAsked, setStartAsked] = useState(() => sessionStorage.getItem('synapane.startAsked') === '1');
+  const closeStart = () => {
+    sessionStorage.setItem('synapane.startAsked', '1');
+    setStartAsked(true);
+  };
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [prefill, setPrefill] = useState<{ text: string; n: number }>();
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SETTINGS.ui.sidebarWidth);
@@ -872,6 +882,14 @@ export default function App() {
       const repeats = new Map<string, number>();
       let errorsInRow = 0;
       let stuck = '';
+      /*
+       * Защита от переписывания: в чате уже есть артефакт, а модель начала писать его заново целиком.
+       * Останавливаем её на первых строках и просим только правку (начало блока edit уже вписано).
+       */
+      const guarded = folder ? null : latestArtifact(resolveArtifacts(working.messages));
+      let guardDone = !guarded || REWRITE_WANTED.test(lastUser);
+      let rewriteAt = -1;
+      let forceEdit = false;
 
       for (let step = 0; ; step++) {
         // Долгая работа агента: между шагами память может кончиться — сжимаем, не дожидаясь нового сообщения
@@ -900,18 +918,29 @@ export default function App() {
         }
         // Сам ответ (с уже сделанными шагами) тоже уходит модели — она видит результаты инструментов
         const history = asst.steps?.length ? [...modelMessages, asst] : modelMessages;
+        // Своя отмена у каждого запроса: защита от переписывания обрывает только его, а не весь ответ
+        const roundCtrl = new AbortController();
+        const relay = () => roundCtrl.abort();
+        ctrl.signal.addEventListener('abort', relay, { once: true });
+        const sys = forceEdit && system.length ? [{ role: 'system' as const, content: system[0].content + '\n\n' + NO_REWRITE_NOTE }] : system;
         const stream = await api.chatCompletions(
           {
-            messages: [...system, ...toApiMessages(history, asst.id, tight === 2 ? 1 : tight ? 2 : undefined, tight === 2)],
+            messages: [
+              ...sys,
+              ...toApiMessages(history, asst.id, tight === 2 ? 1 : tight ? 2 : undefined, tight === 2),
+              // Начало ответа уже написано за модель — она только дописывает замены
+              ...(forceEdit ? [{ role: 'assistant' as const, content: asst.content }] : []),
+            ],
             stream: true,
             // В проекте — файлы и терминал (и документы, когда о них речь); в обычном чате — только документы и только когда о них речь
             ...(folder || docsWanted ? { tools: folder ? (docsWanted ? AGENT_TOOLS : CODE_TOOLS) : DOC_TOOLS, parallel_tool_calls: true } : {}),
-            chat_template_kwargs: { enable_thinking: settings.chat.reasoning !== 'off' },
-            ...reasoningBudget(settings.chat.reasoning),
+            // Дописывание начатого ответа llama-server не совмещает с размышлениями
+            chat_template_kwargs: { enable_thinking: !forceEdit && settings.chat.reasoning !== 'off' },
+            ...(forceEdit ? {} : reasoningBudget(settings.chat.reasoning)),
             temperature: settings.chat.temperature,
             ...(settings.chat.maxTokens ? { max_tokens: settings.chat.maxTokens } : {}),
           },
-          ctrl.signal,
+          roundCtrl.signal,
         );
         /** Вызовы инструментов приходят кусочками — собираем по номеру. */
         const calls: ToolRun[] = [];
@@ -927,6 +956,15 @@ export default function App() {
           if (d?.content) {
             if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: t - reasoningStart };
             asst = { ...asst, content: asst.content + d.content };
+            if (!guardDone && !asst.steps?.length) {
+              const full = extractArtifacts(asst.content).find((x) => x.kind === 'full');
+              const same = full && looksLikeRewrite(guarded!, full.code, full.lang, full.closed);
+              if (same != null) guardDone = true;
+              if (same) {
+                rewriteAt = full.start;
+                break;
+              }
+            }
             // Модель начала писать артефакт — сразу открываем панель
             if (!autoOpened && !folder) {
               const first = extractArtifacts(asst.content)[0];
@@ -964,6 +1002,16 @@ export default function App() {
             liveTps: tokens > 3 && elapsed > 0 ? (tokens - 1) / elapsed : undefined,
           });
         }
+        ctrl.signal.removeEventListener('abort', relay);
+        if (rewriteAt >= 0) {
+          roundCtrl.abort();
+          asst = { ...asst, content: asst.content.slice(0, rewriteAt) + EDIT_PREFILL };
+          rewriteAt = -1;
+          forceEdit = true;
+          show(asst);
+          continue;
+        }
+        forceEdit = false;
         predicted += roundPredicted;
         const made = calls
           .filter(Boolean)
@@ -1341,6 +1389,25 @@ export default function App() {
       />
     );
   if (appInfo?.windowMode === 'app' && inTab && !import.meta.env.DEV) return <InstallScreen installed={appInfo.installed} />;
+  // Состояние ещё не пришло от помощника — пустой фон, а не экран загрузки (иначе он мелькнёт и сменится)
+  if (status.state === 'loading' && status.message === undefined && status.progress === undefined) return <div className="loading-screen" />;
+  if (status.state === 'ready' && status.idle && !startAsked)
+    return (
+      <StartScreen
+        onStart={(path, current) => {
+          // Экран загрузки сразу, в том же кадре: иначе на миг мелькнёт само окно
+          setStatus({ state: 'loading', progress: 0, message: 'Загружаю модель в видеокарту…' });
+          closeStart();
+          if (current) void wakeModel();
+          else
+            api.switchModel(path).then(modelSwitched, (e) => {
+              showToast((e as Error).message);
+              pollStatus.current();
+            });
+        }}
+        onSkip={closeStart}
+      />
+    );
   if (status.state !== 'ready')
     return (
       <LoadingScreen

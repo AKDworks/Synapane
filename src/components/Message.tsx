@@ -185,8 +185,11 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
   const groups: AgentStep[] = [];
   for (const s of steps) {
     const last = groups[groups.length - 1];
-    if (last && !last.note && !s.content && !s.reasoning) last.calls = [...last.calls, ...s.calls];
-    else groups.push({ ...s });
+    if (last && !last.note && !s.content && !s.reasoning) {
+      last.calls = [...last.calls, ...s.calls];
+      // Написанное по ходу работы тоже переезжает в склеенный шаг, иначе оно пропадёт из чата
+      last.note = s.note;
+    } else groups.push({ ...s });
   }
   // Модель пишет вызов сразу после действий, без слов — строка встаёт в тот же список
   const tailCalls = !m.reasoning && !m.content && groups.length ? (m.draftCalls ?? []) : [];
@@ -203,7 +206,11 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
           {s.content && <Markdown text={s.content} streaming={false} />}
           <ToolRuns runs={s.calls} />
           {/* Написали агенту, пока он работал */}
-          {s.note && <div className="agent-note">{s.note}</div>}
+          {s.note && (
+            <div className="msg msg-user agent-note">
+              <div className="msg-user-bubble">{s.note}</div>
+            </div>
+          )}
         </div>
       ))}
       {waiting && (

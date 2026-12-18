@@ -42,6 +42,8 @@ Synapane сам управляет llama.cpp: скачивает его и мо�
 
 Нужны Windows 10 или 11 и [Node.js 24](https://nodejs.org/).
 
+Скачайте Synapane (**Download ZIP** в меню **Code** или `git clone https://github.com/AKDworks/Synapane.git`), откройте папку в терминале и выполните:
+
 ```powershell
 npm install
 npm run shortcut

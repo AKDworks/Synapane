@@ -839,7 +839,11 @@ export function Composer(p: Props) {
             <div className="queued">
               {p.queued.map((q, i) => (
                 <div key={i} className="queued-item">
-                  <I.Clock size={14} />
+                  <span className="queued-dots" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
                   <span className="queued-text">{q}</span>
                   <button className="icon-btn small" aria-label="Убрать из очереди" onClick={() => p.onUnqueue(i)}>
                     <I.Close size={14} />

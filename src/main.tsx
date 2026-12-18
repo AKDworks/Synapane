@@ -16,8 +16,15 @@ window.addEventListener('beforeinstallprompt', (e) => {
   window.dispatchEvent(new Event('synapane-installable'));
 });
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+// Сначала шрифты интерфейса, потом окно: иначе первый кадр рисуется запасным шрифтом и текст прыгает.
+// Шрифты лежат на диске, это доли секунды; на всякий случай ждём не дольше секунды.
+const fonts = ['400 1em "Inter Variable"', '600 1em "Inter Variable"', '400 1em "Source Serif 4 Variable"'].map((f) => document.fonts.load(f));
+Promise.race([Promise.all(fonts), new Promise((r) => setTimeout(r, 1000))])
+  .catch(() => {})
+  .then(() =>
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    ),
+  );

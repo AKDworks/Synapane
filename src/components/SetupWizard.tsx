@@ -33,7 +33,7 @@ export function FitLabel({ name, sizeMb, info }: { name: string; sizeMb: number;
 }
 
 /** Карточка-вариант: значок, название, строка пояснения, отметка справа. */
-function Choice({
+export function Choice({
   icon,
   title,
   desc,

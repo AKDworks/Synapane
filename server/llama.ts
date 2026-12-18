@@ -333,6 +333,22 @@ export class Llama {
     return null;
   }
 
+  /**
+   * Запуск Synapane без модели: окно спросит, с какой работать. Модель, которую уже запустил
+   * кто-то другой (старый .bat), просто подхватываем.
+   */
+  async idle() {
+    if ((await this.health()) === 200) return this.start();
+    this.status = {
+      state: 'ready',
+      model: this.modelName || prettyModelName(this.cfg.model),
+      contextSize: this.cfg.contextSize * this.scale,
+      baseContextSize: this.cfg.contextSize,
+      asleep: true,
+      idle: true,
+    };
+  }
+
   /** Загрузить выгруженную модель снова. Повторные вызовы ждут ту же загрузку. */
   wake(): Promise<void> {
     if (this.status.state !== 'ready' || !this.status.asleep) return this.waking ?? Promise.resolve();

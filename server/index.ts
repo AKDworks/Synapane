@@ -391,7 +391,8 @@ async function applyContextScale(scale: number) {
 let fatal: ModelStatus | null = null;
 
 /** Запуск модели — только у того процесса, который занял адрес (второй запуск ярлыка её не трогает). */
-function startModel() {
+/** lazy: при запуске Synapane модель не грузим, окно спросит, с какой работать. */
+function startModel(lazy = false) {
   // Первоначальная настройка не пройдена — модель не трогаем, окно покажет настройку
   if (!store.settings.model.setupDone) {
     llama.status = { state: 'setup' };
@@ -401,8 +402,16 @@ function startModel() {
     llama.status = { state: 'error', message: configError };
     return;
   }
-  llama
-    .start()
+  if (lazy) {
+    llama.idle().catch((e) => (llama.status = { state: 'error', message: String(e) }));
+    return;
+  }
+  runModel(llama.start());
+}
+
+/** Модель грузится: с увеличенной памятью не влезла — пробуем обычный размер. */
+function runModel(loading: Promise<void>) {
+  loading
     .then(async () => {
       // С увеличенной памятью не запустилась — пробуем обычный размер
       if (llama.scale > 1 && memoryTooBig()) {
@@ -777,7 +786,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   }
   if (p === '/api/model/wake' && m === 'POST') {
     if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
-    llama.wake().catch((e) => log('Загрузка модели:', (e as Error).message));
+    runModel(llama.wake());
     return sendJson(res, { ok: true });
   }
   // «Работать в обычном браузере» с экрана установки: открываем вкладку и дальше запускаемся так же
@@ -974,7 +983,7 @@ server.on('error', async (e: NodeJS.ErrnoException) => {
 
 server.listen(cfg.port, '127.0.0.1', async () => {
   log(`Synapane работает: ${URL_SELF}`);
-  startModel();
+  startModel(true);
   building = ensureBuilt().catch((e) => {
     log((e as Error).message, (e as BuildError).details ?? '');
     fatal = {

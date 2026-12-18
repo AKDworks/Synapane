@@ -1,6 +1,6 @@
 {
   "name": "synapane",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Лёгкий интерфейс для локальных нейросетей на llama.cpp",
   "license": "MIT",
   "private": true,
@@ -13,7 +13,6 @@
     "build": "tsc --noEmit -p . && tsc -p tsconfig.server.json && vite build",
     "check": "tsc --noEmit -p . && tsc -p tsconfig.server.json",
     "preview": "vite preview",
-    "logo": "node scripts/build-logo.mjs",
     "shortcut": "node scripts/shortcut.mjs",
     "install-app": "node scripts/install-app.mjs"
   },

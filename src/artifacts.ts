@@ -248,6 +248,33 @@ export function latestArtifact(map: Map<string, Artifact>): Artifact | null {
   return last;
 }
 
+/** Строки, которые есть в любой странице: по ним нельзя понять, тот же это файл или другой. */
+const BOILERPLATE = /^(<!doctype[^>]*>|<\/?(html|head|body|style|script)\b[^>]*>|<meta\b[^>]*>|[{}()\[\];,]+)$/i;
+/** Значимые строки кода: без пустых, шаблонных и совсем коротких. */
+const meaningful = (code: string) =>
+  code
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 3 && !BOILERPLATE.test(l));
+
+/**
+ * Модель начала писать заново уже готовый артефакт вместо правки (маленькие модели так делают часто).
+ * true — это тот же файл, false — другой, null — пока написано слишком мало, чтобы понять.
+ */
+export function looksLikeRewrite(old: Pick<Artifact, 'code' | 'lang'>, body: string, lang: ArtifactLang, closed: boolean): boolean | null {
+  if (lang !== old.lang) return false;
+  const TITLE = /<title[^>]*>([^<]{1,80})<\/title>/i;
+  const was = TITLE.exec(old.code)?.[1]?.trim().toLowerCase();
+  const now = TITLE.exec(body)?.[1]?.trim().toLowerCase();
+  if (was && now) return was === now;
+  // Без названия — сравниваем первые строки с текущим кодом
+  const lines = meaningful(body).slice(0, 20);
+  if (lines.length < 12 && !closed) return null;
+  if (!lines.length) return false;
+  const known = new Set(meaningful(old.code));
+  return lines.filter((l) => known.has(l)).length / lines.length >= 0.7;
+}
+
 export function artifactTitle(code: string, lang: ArtifactLang): string {
   const t = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(code)?.[1]?.trim();
   if (t) return t;
