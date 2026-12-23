@@ -4,7 +4,7 @@ import type { AgentStep, StoredMessage } from '../api';
 import { Markdown } from './Markdown';
 import { Thinking } from './Thinking';
 import { ToolRuns } from './ToolRuns';
-import { WRITE_TOOLS } from '../agent';
+import { WRITE_TOOLS, plural } from '../agent';
 import { copyText, formatBytes, formatSeconds, messageTime } from '../utils';
 
 export interface LiveInfo {
@@ -96,7 +96,7 @@ function FileChips({ files }: { files: NonNullable<StoredMessage['files']> }) {
             </span>
             <div className="attach-chip-text">
               <div className="attach-chip-name">{name}</div>
-              <div className="attach-chip-meta">{list.length} файлов</div>
+              <div className="attach-chip-meta">{plural(list.length, 'файл', 'файла', 'файлов')}</div>
             </div>
           </div>
         );

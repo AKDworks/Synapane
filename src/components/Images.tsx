@@ -7,6 +7,7 @@ import { DrawingCard, imageBox } from './ImageDrawing';
 import { Lightbox, Presence, useSlidingThumb } from './Overlays';
 import { gb, useDownloads } from './SetupWizard';
 import { ModelLogo } from './ModelLogo';
+import { askNotify, notify } from '../notify';
 import { Chip, Option, useDictation, VoiceMic, Waveform } from './Composer';
 
 /** Таблетки под полем: основные стили, кроме Логотипа (он в сетке), и «Другие» — ко всем стилям. */
@@ -313,6 +314,7 @@ export function ImagesPage({
       if (j.state !== 'running') {
         persist();
         load();
+        if (j.state !== 'cancelled') notify(threadRef.current.title, j.state === 'error' ? 'Не получилось нарисовать' : 'Картинка готова', id);
         // Правили картинку — результат сразу готов к следующей правке
         if (j.image && threadRef.current.id === shownRef.current && threadRef.current.turns.at(-1)?.key === key && threadRef.current.turns.at(-1)?.sources) {
           const next = await prepareEdit(api.imageUrl(j.image.id)).catch(() => null);
@@ -327,6 +329,7 @@ export function ImagesPage({
   const send = async () => {
     const t = text.trim();
     if (!t || !ready) return;
+    askNotify();
     setError('');
     const shape = autoShape(t, style);
     const src = sources;

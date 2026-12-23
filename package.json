@@ -1,6 +1,6 @@
 {
   "name": "synapane",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Лёгкий интерфейс для локальных нейросетей на llama.cpp",
   "license": "MIT",
   "private": true,

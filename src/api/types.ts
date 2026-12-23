@@ -308,6 +308,8 @@ export interface Settings {
     sendKey: 'enter' | 'ctrl-enter';
     /** Как открывать Synapane ярлыком: своим окном (приложение Edge) или вкладкой в браузере по умолчанию. */
     openIn: 'app' | 'browser';
+    /** Уведомления Windows, когда окно не на виду. */
+    notify: boolean;
   };
   chat: {
     /** Сколько модель размышляет перед ответом: off — сразу отвечает, max — без ограничений. */
@@ -325,6 +327,8 @@ export interface Settings {
      * Больше — длиннее разговоры, но медленнее и нужно больше видеопамяти.
      */
     contextScale: ContextScale;
+    /** Ускорение: держать самые нужные части MoE-модели в видеопамяти. */
+    boost: boolean;
     /** Первоначальная настройка пройдена. Нет — сначала показываем её, модель не запускаем. */
     setupDone: boolean;
   };
@@ -351,9 +355,10 @@ export const DEFAULT_SETTINGS: Settings = {
     chatWidth: 'normal',
     sendKey: 'enter',
     openIn: 'browser',
+    notify: true,
   },
   chat: { reasoning: 'low', temperature: 0.7, maxTokens: 0, autoCompact: true },
-  model: { contextScale: 4, setupDone: false },
+  model: { contextScale: 4, boost: false, setupDone: false },
   agent: { mode: 'auto' },
 };
 
@@ -640,6 +645,8 @@ export type ModelStatus =
       notice?: string;
       /** Модель не умеет вызывать инструменты: память она учитывает, но сама в неё не записывает. */
       noTools?: boolean;
+      /** Ускорение включено в настройках: работает ли оно с этой моделью, а если нет, то почему. */
+      boost?: { on: boolean; why?: string };
       /** Модель выгружена кнопкой «Освободить»: загрузится снова при следующем сообщении. */
       asleep?: boolean;
       /** Synapane только запустился и модель ещё не загружали: окно спрашивает, с какой работать. */

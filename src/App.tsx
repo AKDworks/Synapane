@@ -29,6 +29,7 @@ const WANTS_DOC =
 /** Просят нарисовать: тогда модели даём инструмент для картинок. */
 const WANTS_IMAGE = /нарису|рисун|картинк|изображени|иллюстрац|фотограф|обои|аватар|логотип|постер|арт\b|draw|image|picture|illustration/i;
 import { askReason } from './permissions';
+import { askNotify, notify, setNotify } from './notify';
 import { AgentContext } from './components/ToolRuns';
 import { CompactMark, CompactingRow } from './components/Compact';
 import { AUTO_COMPACT_AT, activeCompact, compactRequest, summaryNote, visibleMessages } from './compact';
@@ -293,6 +294,9 @@ export default function App() {
   };
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  setNotify(settings.ui.notify);
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const toastTimer = useRef<number>(undefined);
@@ -502,13 +506,16 @@ export default function App() {
   }, [activeProjectId]);
 
   const updateSettings = useCallback((s: Settings) => {
-    const restart = s.model.contextScale !== settingsRef.current.model.contextScale;
+    const was = settingsRef.current.model;
+    const st = statusRef.current;
+    const boosted = s.model.boost !== was.boost && !(st.state === 'ready' && st.asleep);
+    const restart = s.model.contextScale !== was.contextScale || boosted;
     setSettings(s);
     api.saveSettings(s).then(
       () => {
-        // Поменяли память модели — помощник перезапускает модель, показываем загрузку
+        // Поменяли память модели или ускорение — помощник перезапускает модель, показываем загрузку
         if (!restart) return;
-        setStatus({ state: 'loading', progress: 0, message: 'Перезапускаю модель с новым размером памяти…' });
+        setStatus({ state: 'loading', progress: 0, message: 'Перезапускаю модель…' });
         pollStatus.current();
       },
       () => {},
@@ -777,6 +784,7 @@ export default function App() {
   const memoryText = memoryOn ? (facts.length ? memoryNote(facts) : '') + (canRemember ? JSON.stringify(MEMORY_TOOL) : '') : '';
 
   const send = async (text: string) => {
+    askNotify();
     // Модель выгружена — сначала загружаем её; сообщение уйдёт, как только она будет готова
     if (status.state === 'ready' && status.asleep) void wakeModel();
     const now = Date.now();
@@ -876,6 +884,7 @@ export default function App() {
       scalePicked.current = true;
       setScaleAnswered(true);
     }
+    if (s.model.boost !== settingsRef.current.model.boost) setSettingsTab('model');
     if (s.agent.mode === 'full' && settingsRef.current.agent.mode !== 'full') setPendingFull(s);
     else updateSettings(s);
   };
@@ -934,6 +943,7 @@ export default function App() {
     let asst: StoredMessage = { ...base, id: uid(), role: 'assistant', content: '', createdAt: Date.now() };
     const startedAt = performance.now();
     let autoOpened = false;
+    let failed = false;
     const folder = working.folder;
 
     const show = (m: StoredMessage) =>
@@ -1199,6 +1209,7 @@ export default function App() {
           const reason = askReason(settingsRef.current.agent.mode, call.name, parseArgs(call.arguments));
           if (reason !== null) {
             patchCall(call.id, { status: 'pending', askReason: reason || undefined });
+            notify(working.title, 'Нужно ваше разрешение', call.id);
             const ok = await askUser(call.id);
             if (ok === null) {
               patchCall(call.id, { status: 'stopped' });
@@ -1285,6 +1296,7 @@ export default function App() {
       if (ctrl.signal.aborted) {
         asst = { ...asst, stopped: true };
       } else {
+        failed = true;
         asst = { ...asst, content: asst.content + `\n\n**Ошибка:** ${(e as Error).message}` };
       }
     }
@@ -1312,6 +1324,12 @@ export default function App() {
     setChat((prev) => (prev && prev.id !== final.id ? prev : final));
     setLive(null);
     abortRef.current = null;
+    if (!asst.stopped && !queueRef.current.length) {
+      // Ответ из одной картинки: текста после неё нет
+      const drawn = !asst.content && asst.steps?.at(-1)?.calls.filter((c) => c.name === IMAGE_TOOL.function.name);
+      const bad = failed || (drawn && drawn.some((c) => c.status === 'error'));
+      notify(final.title, bad ? 'Не получилось, посмотрите ошибку' : drawn && drawn.length ? 'Картинка готова' : 'Ответ готов', asst.id);
+    }
     try {
       await api.saveChat(final);
       refreshChats();
@@ -2073,6 +2091,7 @@ export default function App() {
           chatCount={chats.length}
           baseContextSize={status.baseContextSize ?? status.contextSize}
           maxContextSize={status.state === 'ready' ? status.maxContextSize : undefined}
+          boost={status.state === 'ready' ? status.boost : undefined}
           onChange={changeSettings}
           onExport={exportChats}
           onDeleteAll={deleteAllChats}

@@ -383,6 +383,7 @@ function launchMode(): 'app' | 'browser' {
 
 const llama = new Llama(cfg.llama, cfg.modelName, path.join(DATA, 'logs', 'llama.log'), path.join(DATA, 'state.json'));
 llama.scale = store.settings.model.contextScale;
+llama.boost = store.settings.model.boost;
 llama.onScaleLimited = (scale) => {
   log('Память модели уменьшена до её предела: ×' + scale);
   store.saveSettings({ ...store.settings, model: { ...store.settings.model, contextScale: scale as ContextScale } }).catch(() => {});
@@ -403,7 +404,7 @@ function memoryTooBig(): boolean {
  * возвращаем обычный размер и говорим об этом.
  */
 async function applyContextScale(scale: number) {
-  log('Память модели: ×' + scale);
+  log('Память модели: ×' + scale + (llama.boost ? ', с ускорением' : ''));
   await llama.restart(scale);
   if (scale > 1 && memoryTooBig()) {
     log('Не влезла с памятью ×' + scale + ':', llama.status.state === 'error' ? llama.status.message : '');
@@ -1015,11 +1016,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   // Настройки
   if (p === '/api/settings' && m === 'GET') return sendJson(res, store.settings);
   if (p === '/api/settings' && m === 'PUT') {
-    const before = store.settings.model.contextScale;
+    const before = store.settings.model;
     await store.saveSettings(JSON.parse(await readBody(req)));
-    const after = store.settings.model.contextScale;
+    const after = store.settings.model;
+    llama.boost = after.boost;
     // Перезапуск идёт в фоне: окно следит за ним через /api/status
-    if (after !== before) applyContextScale(after).catch((e) => log('Перезапуск модели:', (e as Error).message));
+    // Выгруженную модель ради ускорения не грузим: оно включится при следующей загрузке
+    const boosted = after.boost !== before.boost && !(llama.status.state === 'ready' && llama.status.asleep);
+    if (after.contextScale !== before.contextScale || boosted) applyContextScale(after.contextScale).catch((e) => log('Перезапуск модели:', (e as Error).message));
     return sendJson(res, { ok: true });
   }
 

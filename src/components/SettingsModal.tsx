@@ -3,6 +3,7 @@ import * as I from '../icons';
 import { api, CONTEXT_SCALES, DEFAULT_SETTINGS, REASONING_LEVELS, type Settings } from '../api';
 import { Toggle, useSlidingThumb } from './Overlays';
 import { MODE_DESC, MODE_LABEL } from '../permissions';
+import { askNotify, notifyBlocked, setNotify } from '../notify';
 import { version } from '../../package.json';
 import { checkForUpdate, installUpdate, useUpdate } from '../update';
 
@@ -159,6 +160,7 @@ export function SettingsModal({
   chatCount,
   baseContextSize,
   maxContextSize,
+  boost,
   onChange,
   onExport,
   onDeleteAll,
@@ -175,6 +177,8 @@ export function SettingsModal({
   baseContextSize: number;
   /** Предел памяти модели: размеры больше — серые. */
   maxContextSize?: number;
+  /** Работает ли ускорение с загруженной моделью. */
+  boost?: { on: boolean; why?: string };
   onChange: (s: Settings) => void;
   /** Скачать все чаты одним файлом. */
   onExport: () => void;
@@ -304,6 +308,25 @@ export function SettingsModal({
                       { value: 'ctrl-enter', label: 'Ctrl+Enter' },
                     ]}
                     onChange={(v) => set('ui', { sendKey: v })}
+                  />
+                </Row>
+              </Section>
+              <Section title="Уведомления">
+                <Row
+                  label="Уведомления Windows"
+                  desc={
+                    s.ui.notify && notifyBlocked()
+                      ? 'Браузер их запретил. Разрешите уведомления для Synapane в его настройках.'
+                      : 'Ответ или картинка готовы либо агент ждёт разрешения, а окно свёрнуто.'
+                  }
+                >
+                  <Toggle
+                    checked={s.ui.notify}
+                    onChange={(v) => {
+                      setNotify(v);
+                      askNotify();
+                      set('ui', { notify: v });
+                    }}
                   />
                 </Row>
               </Section>
@@ -469,6 +492,16 @@ export function SettingsModal({
                     }))}
                     onChange={(v) => set('model', { contextScale: v })}
                   />
+                </Row>
+                <Row
+                  label="Ускорение MoE Cache"
+                  desc={
+                    s.model.boost && boost?.why
+                      ? `Сейчас не работает. ${boost.why}`
+                      : 'Для моделей с A в названии, которые не помещаются в видеопамять. После смены модель перезапустится.'
+                  }
+                >
+                  <Toggle checked={s.model.boost} onChange={(v) => set('model', { boost: v })} />
                 </Row>
                 <Row
                   label="Сжимать разговор само"

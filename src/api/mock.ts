@@ -167,6 +167,14 @@ const projects = new Map<string, Project>(SEED_PROJECTS.map((p) => [p.id, struct
 let settings: Settings = structuredClone(DEFAULT_SETTINGS);
 let generalIndex = 0;
 
+const noBoost = new URLSearchParams(window.location.search).has('no-boost');
+let noticedAt = 0;
+function mockNoBoost() {
+  const why = 'Не хватает оперативной памяти: нужно 22 ГБ, свободно 20 ГБ.';
+  const first = noticedAt !== startedAt;
+  noticedAt = startedAt;
+  return { boost: { on: false, why }, ...(first ? { notice: `Ускорение не включилось. ${why}` } : {}) };
+}
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function textOf(m: ApiMessage): string {
@@ -579,6 +587,8 @@ export const mockApi: SynapaneApi = {
       contextSize: 8192 * settings.model.contextScale,
       baseContextSize: 8192,
       maxContextSize: MOCK_MODELS.find((m) => m.name === mockModelName)?.maxContext ?? 131_072,
+      // ?no-boost — ускорение включено, но памяти не хватает
+      ...(settings.model.boost ? (noBoost ? mockNoBoost() : { boost: { on: true } }) : {}),
       ...(asleep ? { asleep: true } : {}),
     };
   },
@@ -883,7 +893,7 @@ export const mockApi: SynapaneApi = {
     return withDefaults(structuredClone(settings));
   },
   async saveSettings(s) {
-    if (s.model.contextScale !== settings.model.contextScale) {
+    if (s.model.contextScale !== settings.model.contextScale || s.model.boost !== settings.model.boost) {
       startedAt = Date.now();
       loadingMs = 2000;
     }

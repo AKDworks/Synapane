@@ -2,14 +2,14 @@
  * Запуск и остановка llama-server (движок, который крутит модель).
  * Если модель уже запущена кем-то другим (например, старым .bat) — просто пользуемся ею и не выключаем.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { ModelStatus } from '../src/api/types.ts';
-import { ggufCaps, ggufContextLength } from './gguf.ts';
+import { ggufCaps, ggufContextLength, ggufSizes } from './gguf.ts';
 import { engineSuits, gpuMemory, gpuSummary, windowsCounters } from './gpu.ts';
 
 export interface LlamaConfig {
@@ -31,6 +31,38 @@ export interface LlamaConfig {
 
 /** Модель заняла в видеокарте меньше — значит, она там не работает, МБ. */
 const ON_GPU_MIN = 300;
+
+/** Запас для ускорения, МБ: видеопамять на контекст и зрение; оперативная — на сам llama-server (около 2 ГБ) и компьютер. */
+const BOOST_VRAM_RESERVE = 2500;
+const BOOST_RAM_RESERVE = 4096;
+const BOOST_DENSE = 'Эта модель его не поддерживает: нужна модель с A в названии, например A3B.';
+const BOOST_FITS = 'Не нужно: модель целиком помещается в видеопамять.';
+
+/**
+ * Папка рядом с llama-server, куда на время перезапуска ложится прочитанный разговор. Путь передаём относительный:
+ * с русскими буквами («D:\\Проекты») llama-server сохраняет разговор не полностью.
+ */
+const KEEP_DIR = 'synapane-slots';
+const KEEP_FILE = 'chat.bin';
+/** Короче не сохраняем, токенов: перечитать быстрее. */
+const KEEP_MIN = 2000;
+/** Сколько места на диске должно быть свободно: длинный разговор занимает несколько гигабайт. */
+const KEEP_DISK = 10 * 2 ** 30;
+
+/** Знает ли эта сборка llama.cpp кэш экспертов: старая с незнакомым параметром не запустится. */
+const knowsCache = new Map<string, boolean>();
+async function engineKnowsCache(server: string): Promise<boolean> {
+  const key = `${server}|${fs.statSync(server).mtimeMs}`;
+  if (!knowsCache.has(key)) {
+    const help = await new Promise<string>((resolve) =>
+      execFile(server, ['--help'], { encoding: 'utf8', windowsHide: true, timeout: 15_000, maxBuffer: 4 << 20 }, (_e, out) => resolve(out ?? '')),
+    );
+    // Пусто — не ответил вовремя: в другой раз спросим снова
+    if (!help) return false;
+    knowsCache.set(key, help.includes('--moe-cache-mib'));
+  }
+  return knowsCache.get(key)!;
+}
 
 /** «Qwen4-35B-A3B-Heretic-IQ3_M.gguf» → «Qwen4 35B A3B Heretic» */
 export function prettyModelName(file: string): string {
@@ -55,6 +87,10 @@ export class Llama {
   private spawned = false;
   /** Во сколько раз память модели больше, чем в config.json (настройка «Память модели»). */
   scale = 1;
+  /** Настройка «Ускорение»: кэш экспертов MoE в видеопамяти. */
+  boost = false;
+  /** Что с ускорением у загруженной модели: работает или почему нет. */
+  private boosted?: { on: boolean; why?: string };
   /** Этап загрузки по журналу llama-server: 0 запуск, 1 чтение с диска, 2 память, 3 зрение, 4 почти готово. */
   private phase = 0;
   /** Размер памяти пришлось уменьшить до предела модели — сохранить его в настройках. */
@@ -117,7 +153,32 @@ export class Llama {
     }
   }
 
-  async start() {
+  /**
+   * Размер кэша экспертов или причина, почему он не нужен. Кэш занимает место в видеопамяти, и часть модели
+   * переезжает в оперативную: не хватит её — модель читается с диска, и ответы замедляются в разы.
+   */
+  private async cacheFor(): Promise<number | string> {
+    const g = gpuSummary();
+    if (!g?.nvidia) return 'Работает только с видеокартами NVIDIA.';
+    // Человек сам разложил модель по памяти
+    if (this.cfg.args.some((a) => /^(-ngl|--gpu-layers|--n-gpu-layers|-n?cmoe|--(n-)?cpu-moe|-ot|--override-tensor|--moe-cache.*|-fit|--fit)$/.test(a)))
+      return 'В config.json заданы свои параметры запуска.';
+    const size = ggufSizes(this.cfg.model);
+    if (!size?.experts) return BOOST_DENSE;
+    const m = await gpuMemory();
+    if (!m) return 'Не удалось узнать объём видеопамяти.';
+    const free = m.total - m.used - size.rest - BOOST_VRAM_RESERVE;
+    if (size.experts <= free) return BOOST_FITS;
+    const cache = Math.round(m.total / 4);
+    const ram = size.experts - Math.max(0, free - cache) + BOOST_RAM_RESERVE;
+    const freeRam = os.freemem() / 1048576;
+    if (ram > freeRam) return `Не хватает оперативной памяти: нужно ${Math.ceil(ram / 1024)} ГБ, свободно ${Math.floor(freeRam / 1024)} ГБ.`;
+    if (!(await engineKnowsCache(this.cfg.server))) return 'Установленный llama.cpp его не поддерживает, нужна более новая версия.';
+    return cache;
+  }
+
+  /** noBoost: с ускорением модель только что не запустилась, пробуем без него. */
+  async start(noBoost = false): Promise<void> {
     this.startedAt = Date.now();
     this.port = this.cfg.port;
     const first = await this.health();
@@ -161,6 +222,25 @@ export class Llama {
       args.push('--cache-type-k', 'q8_0', '--cache-type-v', 'q8_0');
     }
 
+    if (!this.cfg.args.includes('--slot-save-path')) {
+      try {
+        fs.mkdirSync(path.join(cwd, KEEP_DIR), { recursive: true });
+        args.push('--slot-save-path', KEEP_DIR);
+      } catch {
+        // в папку движка нельзя писать — разговор после перезапуска прочитается заново
+      }
+    }
+
+    this.boosted = undefined;
+    if (noBoost) this.boosted = { on: false, why: 'С ним эта модель не запустилась.' };
+    else if (this.boost) {
+      const cache = await this.cacheFor().catch(() => 'Не удалось проверить модель.');
+      this.boosted = typeof cache === 'number' ? { on: true } : { on: false, why: cache };
+      // Модели оно просто не нужно — об этом сказано в настройках, уведомлять при каждой загрузке незачем
+      if (typeof cache === 'string' && cache !== BOOST_DENSE && cache !== BOOST_FITS) this.notice ??= `Ускорение не включилось. ${cache}`;
+      if (typeof cache === 'number') args.push('--moe-cache-mib', String(cache));
+    }
+
     this.gpuBefore = (await gpuMemory())?.used;
     this.modelMb = undefined;
     this.onCpu = false;
@@ -200,6 +280,7 @@ export class Llama {
     while (this.child && this.status.state === 'loading') {
       const h = await this.health();
       if (h === 200) {
+        await this.restoreChat();
         await this.markReady(true);
         return;
       }
@@ -215,6 +296,13 @@ export class Llama {
         message: MESSAGE[p],
       };
       await new Promise((r) => setTimeout(r, 700));
+    }
+    if (this.boosted?.on && (this.status as ModelStatus).state === 'error') {
+      this.notice = 'С ускорением модель не запустилась, запускаю без него.';
+      this.tail = [];
+      this.status = { state: 'loading', progress: 0, message: 'Запускаю модель без ускорения…' };
+      this.startedAt = Date.now();
+      await this.start(true);
     }
   }
 
@@ -236,6 +324,7 @@ export class Llama {
       contextSize,
       baseContextSize: this.cfg.contextSize,
       ...(maxContextSize ? { maxContextSize } : {}),
+      ...(spawned && this.boosted ? { boost: this.boosted } : {}),
       ...(ggufCaps(this.cfg.model)?.tools === false ? { noTools: true } : {}),
       ...(this.notice ? { notice: this.notice } : {}),
     };
@@ -291,19 +380,75 @@ export class Llama {
    */
   async restart(scale: number, notice?: string) {
     if (!this.spawned) {
-      this.notice = 'Модель запущена не через Synapane — новый размер памяти включится при следующем запуске ярлыком.';
+      this.notice = 'Модель запущена не через Synapane, новые настройки включатся при следующем запуске ярлыком.';
       this.scale = scale;
       if (this.status.state === 'ready') this.status = { ...this.status, notice: this.notice };
       return;
     }
+    const ready = this.status.state === 'ready';
     const asleep = this.status.state === 'ready' && this.status.asleep;
     this.status = { state: 'loading', progress: 0, message: 'Перезапускаю модель…' };
     // Ждём, пока старый процесс уйдёт и освободит порт и видеопамять
+    if (ready && !asleep) await this.saveChat(scale);
     if (!asleep) await this.kill();
     this.scale = scale;
     this.notice = notice;
     this.status = { state: 'loading', progress: 0, message: 'Перезапускаю модель…' };
     await this.start();
+    this.dropChat();
+  }
+
+  /** Разговор сохранён и ждёт новую модель. */
+  private kept = false;
+  private get keepFile() {
+    return path.join(path.dirname(this.cfg.server), KEEP_DIR, KEEP_FILE);
+  }
+
+  /** Просьба к llama-server сохранить или вернуть разговор. */
+  private async slot(id: number, action: 'save' | 'restore'): Promise<boolean> {
+    const res = await fetch(`${this.url}/slots/${id}?action=${action}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filename: KEEP_FILE }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    return res.ok;
+  }
+
+  /**
+   * Перед перезапуском: последний разговор, который модель уже прочитала, — в файл, чтобы не читать его заново
+   * (длинный читается минутами). Не вышло — не страшно, модель перечитает.
+   */
+  private async saveChat(scale: number) {
+    this.kept = false;
+    // С обычным размером память 16-битная, с увеличенным — 8-битная: друг другу они не подходят
+    if (scale > 1 !== this.scale > 1 && !this.cfg.args.some((a) => a.startsWith('--cache-type'))) return;
+    try {
+      const disk = await fsp.statfs(path.dirname(this.keepFile));
+      if (disk.bavail * disk.bsize < KEEP_DISK) return;
+      const slots: { id: number; is_processing: boolean; n_prompt_tokens?: number }[] = await (
+        await fetch(this.url + '/slots', { signal: AbortSignal.timeout(5000) })
+      ).json();
+      if (slots.some((x) => x.is_processing)) return;
+      const size = (x: { n_prompt_tokens?: number }) => x.n_prompt_tokens ?? 0;
+      const last = slots.reduce((a, b) => (size(b) > size(a) ? b : a));
+      if (size(last) < KEEP_MIN || size(last) > this.cfg.contextSize * scale) return;
+      this.kept = await this.slot(last.id, 'save');
+    } catch {
+      // старая сборка llama.cpp или не успели — модель перечитает разговор
+    }
+  }
+
+  /** Новая модель загрузилась: возвращаем ей разговор до первого сообщения. */
+  private async restoreChat() {
+    if (!this.kept) return;
+    this.kept = false;
+    await this.slot(0, 'restore').catch(() => false);
+  }
+
+  private dropChat() {
+    this.kept = false;
+    fs.rmSync(this.keepFile, { force: true });
   }
 
   /**

@@ -21,7 +21,7 @@ export function ggufContextLength(file: string): number | null {
   if (cache.has(key)) return cache.get(key)!;
   let result: number | null = null;
   try {
-    result = read(file, 4).context;
+    result = read(file, 4, 'context').context;
   } catch {
     result = null;
   }
@@ -47,7 +47,7 @@ export function ggufCaps(file: string): { tools: boolean; thinking: boolean } | 
   let result: { tools: boolean; thinking: boolean } | null = null;
   for (const mb of [12, 48]) {
     try {
-      const { template } = read(file, mb, true);
+      const { template } = read(file, mb, 'template');
       if (template) result = { tools: /\btools\b/.test(template), thinking: /enable_thinking|<think|reasoning_content|<\|channel/.test(template) };
       break;
     } catch {
@@ -58,22 +58,65 @@ export function ggufCaps(file: string): { tools: boolean; thinking: boolean } | 
   return result;
 }
 
+const sizesCache = new Map<string, ModelSizes | null>();
+
+/** Из чего состоит модель, МБ: эксперты (слои MoE) и остальное. Таблица слов по слоям не в счёт, её читают с диска. */
+export interface ModelSizes {
+  experts: number;
+  rest: number;
+}
+
+/** Размеры частей модели по списку тензоров; модель из нескольких файлов складываем. null — не удалось прочитать. */
+export function ggufSizes(model: string): ModelSizes | null {
+  if (sizesCache.has(model)) return sizesCache.get(model)!;
+  let result: ModelSizes | null = { experts: 0, rest: 0 };
+  try {
+    const parts = Number(/-00001-of-(\d{5})\.gguf$/i.exec(model)?.[1] ?? 1);
+    for (let i = 1; i <= parts; i++) {
+      const file = parts > 1 ? model.replace(/-00001-of-/i, `-${String(i).padStart(5, '0')}-of-`) : model;
+      let tensors: Tensor[] | undefined;
+      try {
+        tensors = read(file, 12, 'tensors').tensors;
+      } catch {
+        tensors = read(file, 48, 'tensors').tensors;
+      }
+      if (!tensors) throw new Error('не gguf');
+      for (const t of tensors) {
+        if (/_exps\b/.test(t.name)) result.experts += t.bytes / 1048576;
+        else if (!t.name.startsWith('per_layer_token_embd')) result.rest += t.bytes / 1048576;
+      }
+    }
+  } catch {
+    result = null;
+  }
+  sizesCache.set(model, result);
+  return result;
+}
+
+interface Tensor {
+  name: string;
+  bytes: number;
+}
+
 // Типы значений в заголовке GGUF и их размер в байтах (строки и массивы — отдельно)
 const SIZES: Record<number, number> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
-/** Предел памяти лежит в самом начале, до списка слов; шаблон разговора (withTemplate) — после него. */
-function read(file: string, mb: number, withTemplate = false): { context: number | null; template?: string } {
+/** Предел памяти лежит в самом начале, до списка слов; шаблон разговора и список тензоров — после него. */
+function read(file: string, mb: number, want: 'context' | 'template' | 'tensors'): { context: number | null; template?: string; tensors?: Tensor[] } {
   const fd = fs.openSync(file, 'r');
   const buf = Buffer.alloc(mb * 1024 * 1024);
   let len: number;
+  let size: number;
   try {
     len = fs.readSync(fd, buf, 0, buf.length, 0);
+    size = fs.fstatSync(fd).size;
   } finally {
     fs.closeSync(fd);
   }
   if (len < 24 || buf.toString('latin1', 0, 4) !== 'GGUF') return { context: null };
   let pos = 8;
-  pos += 8; // число тензоров
+  const tensorCount = Number(buf.readBigUInt64LE(pos));
+  pos += 8;
   const kvCount = Number(buf.readBigUInt64LE(pos));
   pos += 8;
   const need = (n: number) => {
@@ -122,12 +165,16 @@ function read(file: string, mb: number, withTemplate = false): { context: number
     pos += SIZES[type];
   };
   let arch = '';
+  let align = 32;
   for (let i = 0; i < kvCount; i++) {
     const k = str();
     need(4);
     const type = buf.readUInt32LE(pos);
     pos += 4;
-    if (withTemplate) {
+    if (want === 'tensors') {
+      if (k === 'general.alignment' && type === 4) align = num(type);
+      else skip(type);
+    } else if (want === 'template') {
       if (k === 'tokenizer.chat_template' && type === 8) return { context: null, template: str() };
       skip(type);
     } else if (k === 'general.architecture' && type === 8) arch = str();
@@ -135,6 +182,22 @@ function read(file: string, mb: number, withTemplate = false): { context: number
       const v = num(type);
       return { context: v > 0 ? v : null };
     } else skip(type);
+  }
+  if (want === 'tensors') {
+    // Размер тензора — расстояние до следующего
+    const list: { name: string; offset: number }[] = [];
+    for (let i = 0; i < tensorCount; i++) {
+      const name = str();
+      need(4);
+      const dims = buf.readUInt32LE(pos);
+      need(4 + dims * 8 + 12);
+      pos += 4 + dims * 8 + 4;
+      list.push({ name, offset: Number(buf.readBigUInt64LE(pos)) });
+      pos += 8;
+    }
+    const end = size - Math.ceil(pos / align) * align;
+    list.sort((a, b) => a.offset - b.offset);
+    return { context: null, tensors: list.map((t, i) => ({ name: t.name, bytes: (list[i + 1]?.offset ?? end) - t.offset })) };
   }
   return { context: null };
 }

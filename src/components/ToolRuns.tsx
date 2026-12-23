@@ -1,7 +1,7 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
 import * as I from '../icons';
 import { api, type ToolRun } from '../api';
-import { describeRun, parseArgs, plural, runPath, toolKind } from '../agent';
+import { describeRun, parseArgs, plural, runPath, toolKind, type ToolKind } from '../agent';
 import { DrawingCard, imageBox } from './ImageDrawing';
 
 /**
@@ -313,59 +313,88 @@ const VERBS: Record<string, [done: string, busy: string]> = {
 };
 const fileName = (r: ToolRun) => (runPath(r) || 'файл').split(/[\\/]/).pop()!;
 
+/** Действия, которые сворачиваются вместе с файловыми. Документы, картинки и память — всегда своей строкой. */
+const BATCH_KINDS = new Set<ToolKind>(['command', 'output', 'stop', 'list', 'read', 'write', 'edit', 'delete', 'move']);
+
+/** «Выполнил 17 команд, прочитал 2 файла, изменил 1»: слово «файл» — только у первого файлового действия. */
+function batchTitle(runs: ToolRun[]): string {
+  const kinds = new Map<ToolKind, ToolRun[]>();
+  for (const r of runs) {
+    const kind = toolKind(r.name);
+    kinds.set(kind, [...(kinds.get(kind) ?? []), r]);
+  }
+  let named = false;
+  const files = (verb: string, n: number) => {
+    const text = `${verb} ${named ? n : plural(n, 'файл', 'файла', 'файлов')}`;
+    named = true;
+    return text;
+  };
+  const text = [...kinds]
+    .map(([kind, list]) => {
+      // Один файл, прочитанный по частям, — это один файл
+      const n = new Set(list.map((r) => runPath(r) || 'файл')).size;
+      if (kind === 'command') return `выполнил ${plural(list.length, 'команду', 'команды', 'команд')}`;
+      if (kind === 'output') return 'посмотрел вывод';
+      if (kind === 'stop') return `остановил ${plural(list.length, 'процесс', 'процесса', 'процессов')}`;
+      if (kind === 'list') return 'посмотрел список файлов';
+      if (kind === 'delete') return files('удалил', n);
+      if (kind === 'move') return files('переименовал', list.length);
+      return files(kind === 'read' ? 'прочитал' : kind === 'edit' ? 'изменил' : 'создал', n);
+    })
+    .join(', ');
+  return text[0].toUpperCase() + text.slice(1);
+}
+
 /**
- * Несколько файловых действий подряд — одна строка: «Создал 8 файлов, изменил 1 · accounts.ts, …»,
- * «Прочитал style.css · 2 части». По клику — те же подробные строки.
+ * Несколько действий подряд — одна строка: «Создал 8 файлов, изменил 1 · accounts.ts, …»,
+ * «Прочитал style.css · 2 части», «Выполнил 17 команд, прочитал 2 файла». По клику — те же подробные строки.
  */
 function BatchRow({ runs }: { runs: ToolRun[] }) {
   const [open, setOpen] = useState(false);
-  const busy = runs.some((r) => r.status === 'running' || r.status === 'queued');
+  const current = runs.find((r) => r.status === 'running') ?? runs.find((r) => r.status === 'queued');
+  const busy = !!current;
   const errors = runs.filter((r) => r.status === 'error').length;
-  // Сколько разных файлов у каждого действия — в порядке появления
-  const kinds = new Map<string, Set<string>>();
-  for (const r of runs) {
-    if (!kinds.has(r.name)) kinds.set(r.name, new Set());
-    kinds.get(r.name)!.add(runPath(r) || 'файл');
-  }
+  const onlyFiles = runs.every((r) => r.name in VERBS);
   const files = [...new Set(runs.map(fileName))];
   let title: string;
-  let meta: string[];
-  if (kinds.size === 1) {
+  let meta: string[] = [];
+  if (!onlyFiles) {
+    // Пока работает — видно, что делается сейчас и сколько уже набралось; потом — итог
+    title = current ? describeRun(current).title : batchTitle(runs);
+    if (current) meta.push(plural(runs.length, 'действие', 'действия', 'действий'));
+  } else if (new Set(runs.map((r) => r.name)).size === 1) {
     const name = runs[0].name;
     const verb = VERBS[name][busy ? 1 : 0];
     const one = files.length === 1;
     title = one ? `${verb} ${runPath(runs[0]) || files[0]}` : `${verb} ${plural(files.length, 'файл', 'файла', 'файлов')}`;
+    if (busy) title += '…';
     meta = [
       one ? (name === 'read_file' ? plural(runs.length, 'часть', 'части', 'частей') : plural(runs.length, 'правка', 'правки', 'правок')) : files.join(', '),
     ];
   } else {
-    // «Создал 8 файлов, изменил 1, прочитал 2»: первое слово с большой буквы, остальные — с маленькой
-    title = [...kinds].map(([name, set], i) => {
-      const verb = VERBS[name][0];
-      const n = i === 0 ? plural(set.size, 'файл', 'файла', 'файлов') : String(set.size);
-      return `${i === 0 ? verb : verb.toLowerCase()} ${n}`;
-    }).join(', ');
+    title = batchTitle(runs) + (busy ? '…' : '');
     meta = [files.join(', ')];
   }
-  if (busy) title += '…';
   if (errors) meta.push(`ошибок: ${errors}`);
+  // Файлы дописываются быстро, а команда может идти долго — уже готовое можно посмотреть, не дожидаясь конца
+  const expandable = !busy || !onlyFiles;
   const status: ToolRun['status'] = busy ? 'running' : errors === runs.length ? 'error' : 'done';
   return (
     <div className="tool-item">
       <button
         className={'tool-row ' + status + (open ? ' open' : '')}
-        onClick={() => !busy && setOpen((o) => !o)}
-        disabled={busy}
-        aria-expanded={busy ? undefined : open}
+        onClick={() => expandable && setOpen((o) => !o)}
+        disabled={!expandable}
+        aria-expanded={expandable ? open : undefined}
       >
         <span className={'tool-icon' + (busy ? ' busy' : '')}>
-          <RunIcon run={{ ...runs[0], status }} />
+          <RunIcon run={{ ...(current ?? runs[0]), status }} />
         </span>
         <span className={'tool-title' + (busy ? ' shimmer' : '')}>{title}</span>
-        <span className="tool-meta">{meta.join(', ')}</span>
-        {busy ? <span className="tool-chevron-space" /> : <I.Chevron size={15} className="tool-chevron" />}
+        {!!meta.length && <span className="tool-meta">{meta.join(', ')}</span>}
+        {expandable ? <I.Chevron size={15} className="tool-chevron" /> : <span className="tool-chevron-space" />}
       </button>
-      {!busy && (
+      {expandable && (
         <Collapse open={open}>
           <div className="tool-batch">
             {runs.map((r) => (
@@ -380,15 +409,23 @@ function BatchRow({ runs }: { runs: ToolRun[] }) {
 
 type Item = { run: ToolRun } | { group: ToolRun[] } | { batch: ToolRun[] };
 
-/** Можно ли свернуть с соседями: создание, чтение и правки файлов, не ждущие ответа и без кнопки «Открыть» (страница .html). */
-const batchable = (r: ToolRun) => r.name in VERBS && r.status !== 'pending' && r.status !== 'denied' && !previewOf(r);
+/** Можно ли свернуть с соседями: команды и работа с файлами, кроме ждущих ответа, отклонённых и остановленных. */
+const batchable = (r: ToolRun) => BATCH_KINDS.has(toolKind(r.name)) && !['pending', 'denied', 'stopped'].includes(r.status);
 
-/** Подряд идущие чтения или правки склеиваем: правки одного файла — с общим списком изменений, остальное — списком строк. */
+/** Подряд идущие действия склеиваем: правки одного файла — с общим списком изменений, остальное — списком строк. */
 function groupRuns(runs: ToolRun[]): Item[] {
+  // Кнопка «Открыть» нужна одна на сайт или страницу: отдельной строкой остаётся последнее действие с ней
+  const opens = new Map<string, ToolRun>();
+  for (const r of runs) {
+    const p = previewOf(r);
+    if (p) opens.set(p.title, r);
+  }
+  const alone = new Set(opens.values());
+  const joins = (r: ToolRun) => batchable(r) && !alone.has(r);
   const chunks: ToolRun[][] = [];
   for (const r of runs) {
     const last = chunks[chunks.length - 1];
-    if (last && batchable(r) && batchable(last[0])) last.push(r);
+    if (last && joins(r) && joins(last[0])) last.push(r);
     else chunks.push([r]);
   }
   return chunks.map((c): Item => {
