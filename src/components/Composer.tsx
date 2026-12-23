@@ -47,13 +47,13 @@ function joinPhrases(a: string, b: string): string {
  * В паузах между фразами готовая фраза распознаётся начисто и фиксируется; по ходу речи 3–4 раза в секунду
  * распознаётся только текущая фраза — это доли секунды. В конце остаётся распознать лишь последнюю фразу.
  */
-function useDictation(onText: (t: string) => void, onError: (t: string) => void) {
+export function useDictation(onText: (t: string) => void, onError: (t: string) => void) {
   const [state, setState] = useState<DictState>('idle');
   const [interim, setInterim] = useState('');
   const levels = useRef<Levels>({ list: [], at: 0 });
   const rec = useRef<Recording | null>(null);
-  // Текущая фраза: откуда начинается, была ли в ней речь, сколько уже длится тишина
-  const phrase = useRef({ start: 0, spoke: false, quietFrom: -1, frames: [] as { at: number; level: number }[] });
+  // Текущая фраза: откуда начинается, была ли в ней речь, где речь звучала последний раз, сколько уже длится тишина
+  const phrase = useRef({ start: 0, spoke: false, loud: 0, loudAt: 0, quietFrom: -1, frames: [] as { at: number; level: number }[] });
   // Зафиксированный текст и очередь фиксации (фразы распознаются по порядку)
   const done = useRef({ text: '', chain: Promise.resolve() as Promise<void>, gen: 0 });
   const live = useRef({ busy: false, len: 0 });
@@ -82,6 +82,13 @@ function useDictation(onText: (t: string) => void, onError: (t: string) => void)
     setState('idle');
   };
 
+  // Пока вы говорите, музыка и видео играют тише
+  useEffect(() => {
+    if (state !== 'rec') return;
+    api.hush(true).catch(() => {});
+    return () => void api.hush(false).catch(() => {});
+  }, [state]);
+
   useEffect(() => {
     if (state !== 'rec') return;
     const onKey = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && cancel();
@@ -91,7 +98,9 @@ function useDictation(onText: (t: string) => void, onError: (t: string) => void)
     const t = window.setInterval(() => {
       const r = rec.current;
       if (!r || live.current.busy) return;
-      const { start } = phrase.current;
+      const { start, spoke } = phrase.current;
+      // В тишине распознавать нечего: модель приняла бы шум за слово («да»)
+      if (!spoke) return;
       const len = r.length();
       if (len - start < SR * 0.3 || len - live.current.len < SR * 0.12) return;
       live.current = { busy: true, len };
@@ -128,7 +137,10 @@ function useDictation(onText: (t: string) => void, onError: (t: string) => void)
     p.frames.push({ at, level });
     if (p.frames.length > 40) p.frames.shift();
     if (level >= QUIET) {
-      p.spoke = true;
+      // Речь — хотя бы 150 мс громкого звука подряд или вразбивку; короткий щелчок (мышь, клавиша) речью не считается
+      p.loud++;
+      if (p.loud >= 3) p.spoke = true;
+      p.loudAt = at;
       p.quietFrom = -1;
     } else if (p.quietFrom < 0) p.quietFrom = at;
     let cut = -1;
@@ -137,8 +149,9 @@ function useDictation(onText: (t: string) => void, onError: (t: string) => void)
     // Говорят без пауз — режем по самому тихому месту последних 2 секунд
     else if (at - p.start > SR * MAX_PHRASE_S) cut = p.frames.reduce((m, f) => (f.level < m.level ? f : m), p.frames[0]).at;
     if (cut <= p.start) return;
-    commit(r, p.start, cut);
-    phrase.current = { start: cut, spoke: false, quietFrom: -1, frames: [] };
+    // Фраза без речи (долгая тишина) не распознаётся: модель выдумала бы слово из шума
+    if (p.spoke) commit(r, p.start, cut);
+    phrase.current = { start: cut, spoke: false, loud: 0, loudAt: 0, quietFrom: -1, frames: [] };
     live.current.len = 0;
     // Фраза ушла на чистовое распознавание — пока оно идёт, показываем её последний набросок как есть
     void done.current.chain.then(() => rec.current === r && phrase.current.start === cut && show(''));
@@ -153,8 +166,10 @@ function useDictation(onText: (t: string) => void, onError: (t: string) => void)
       setState('busy');
       try {
         await r.stop();
-        // Осталось распознать только последнюю фразу
-        commit(r, phrase.current.start, r.length());
+        // Осталось распознать только последнюю фразу — если в ней была речь, и только до её конца
+        // (+0,4 с): тишина и щелчок мыши в конце записи превращались в лишнее «Да.»
+        const last = phrase.current;
+        if (last.spoke) commit(r, last.start, Math.min(r.length(), last.loudAt + SR * 0.4));
         await done.current.chain;
         const text = done.current.text.trim();
         if (text) onText(text);
@@ -167,7 +182,7 @@ function useDictation(onText: (t: string) => void, onError: (t: string) => void)
       return;
     }
     levels.current = { list: [], at: 0 };
-    phrase.current = { start: 0, spoke: false, quietFrom: -1, frames: [] };
+    phrase.current = { start: 0, spoke: false, loud: 0, loudAt: 0, quietFrom: -1, frames: [] };
     done.current = { text: '', chain: Promise.resolve(), gen: done.current.gen + 1 };
     live.current = { busy: false, len: 0 };
     setInterim('');
@@ -190,7 +205,7 @@ type Levels = { list: number[]; at: number };
  * Полоска громкости: редкие столбики плавно едут справа налево, тишина — точки.
  * Новый столбик выезжает из-за правого края, старые тают у левого. Цвет — из CSS (color).
  */
-function Waveform({ levels, active }: { levels: { current: Levels }; active: boolean }) {
+export function Waveform({ levels, active }: { levels: { current: Levels }; active: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const c = ref.current;
@@ -241,7 +256,7 @@ function Waveform({ levels, active }: { levels: { current: Levels }; active: boo
  * Микрофон: нажали — пишем, нажали ещё раз — распознаём и вставляем текст в поле.
  * Модели для голоса ещё нет — над кнопкой меню «скачать GigaAM v4».
  */
-function VoiceMic({
+export function VoiceMic({
   state,
   onToggle,
   model,
@@ -258,7 +273,7 @@ function VoiceMic({
   const btnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   useDismiss(setup, () => setSetup(false), btnRef, menuRef);
-  const { jobs, start, stop, error } = useDownloads(undefined, (d) => {
+  const { jobs, start, stop, discard, error } = useDownloads(undefined, (d) => {
     if (d.id !== FIRST_VOICE.id) return;
     onModel(d.id);
     setSetup(false);
@@ -285,6 +300,7 @@ function VoiceMic({
               job={jobs[FIRST_VOICE.id]}
               onStart={() => start(FIRST_VOICE.id)}
               onStop={() => stop(FIRST_VOICE.id)}
+              onCancel={() => discard(FIRST_VOICE.id)}
             />
             {error && <div className="setup-fit slow voice-menu-error">{error}</div>}
             <div className="menu-sep" />
@@ -348,6 +364,9 @@ interface Props {
   onPickWorkFolder: () => void;
   /** «Начать с нуля» — новая пустая папка. */
   onNewWorkFolder: () => void;
+  /** Память о пользователе в этом чате. */
+  memoryOn: boolean;
+  onMemoryChange: (on: boolean) => void;
   /** Сжать контекст (нет — сейчас сжимать нечего или модель занята). */
   onCompact?: () => void;
   /** Открыть прикреплённую картинку на весь экран. */
@@ -365,7 +384,7 @@ interface Props {
 }
 
 /** Кнопка-переключатель под полем ввода с выпадающим списком вверх. */
-function Chip({
+export function Chip({
   icon,
   label,
   muted,
@@ -395,7 +414,7 @@ function Chip({
   );
 }
 
-function Option({
+export function Option({
   active,
   title,
   description,
@@ -495,6 +514,7 @@ function ProjectMenu({
 const PART_COLOR: Record<ContextPart['id'], string> = {
   rules: 'var(--ctx-rules)',
   profile: 'var(--ctx-profile)',
+  memory: 'var(--ctx-memory)',
   summary: 'var(--ctx-summary)',
   messages: 'var(--ctx-messages)',
   attachments: 'var(--ctx-attachments)',
@@ -503,13 +523,11 @@ const PART_COLOR: Record<ContextPart['id'], string> = {
 const fmtK = (n: number) => (n >= 10_000 ? `${(n / 1000).toFixed(1).replace('.', ',')} тыс.` : n.toLocaleString('ru-RU'));
 const fmtPct = (x: number) => `${(x * 100).toFixed(x > 0 && x < 0.1 ? 1 : 0).replace('.', ',')} %`;
 
-/** Кольцо заполненности и подробное окно: что именно занимает память модели. */
-function ContextRing({ parts, size, onCompact }: { parts: ContextPart[]; size: number; onCompact?: () => void }) {
+/** Полоска заполненности и подробное окно: что именно занимает память модели. */
+function ContextMeter({ parts, size, onCompact }: { parts: ContextPart[]; size: number; onCompact?: () => void }) {
   const used = parts.reduce((s, x) => s + x.tokens, 0);
   const pct = Math.min(1, used / size);
   const free = Math.max(0, size - used);
-  const r = 7;
-  const c = 2 * Math.PI * r;
   const level = pct > 0.9 ? 'danger' : pct > 0.7 ? 'warn' : '';
   const shown = parts.filter((x) => x.tokens > 0);
   // Окно открывается нажатием (не наведением): мышь, идущая к микрофону, его не задевает
@@ -519,7 +537,7 @@ function ContextRing({ parts, size, onCompact }: { parts: ContextPart[]; size: n
   return (
     <div
       ref={ref}
-      className={'context-ring ' + level + (open ? ' open' : '')}
+      className={'context-meter ' + level + (open ? ' open' : '')}
       tabIndex={0}
       role="button"
       aria-expanded={open}
@@ -527,18 +545,9 @@ function ContextRing({ parts, size, onCompact }: { parts: ContextPart[]; size: n
       onClick={(e) => !(e.target as HTMLElement).closest('.context-pop') && setOpen((o) => !o)}
       onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), setOpen((o) => !o))}
     >
-      <svg width="20" height="20" viewBox="0 0 20 20">
-        <circle cx="10" cy="10" r={r} className="ring-bg" />
-        <circle
-          cx="10"
-          cy="10"
-          r={r}
-          className="ring-fg"
-          strokeDasharray={c}
-          strokeDashoffset={c * (1 - pct)}
-          transform="rotate(-90 10 10)"
-        />
-      </svg>
+      <span className="context-track">
+        <span className="context-fill" style={{ width: `${pct * 100}%` }} />
+      </span>
       <div className="context-pop">
         <div className="ctx-title">Контекст</div>
         <div className="ctx-sub">
@@ -553,8 +562,8 @@ function ContextRing({ parts, size, onCompact }: { parts: ContextPart[]; size: n
           ))}
         </div>
         <div className="ctx-rows">
-          {parts.map((x) => (
-            <div key={x.id} className={'ctx-row' + (x.tokens ? '' : ' zero')}>
+          {shown.map((x) => (
+            <div key={x.id} className="ctx-row">
               <span className="ctx-dot" style={{ background: PART_COLOR[x.id] }} />
               <span className="ctx-label">{x.label}</span>
               <span className="ctx-num">{fmtK(x.tokens)}</span>
@@ -568,10 +577,12 @@ function ContextRing({ parts, size, onCompact }: { parts: ContextPart[]; size: n
             <span className="ctx-pct">{fmtPct(free / size)}</span>
           </div>
         </div>
-        <button className="btn small ctx-compact" disabled={!onCompact} onClick={onCompact}>
-          <I.Compress size={14} />
-          Сжать контекст
-        </button>
+        {onCompact && (
+          <button className="btn small ctx-compact" onClick={onCompact}>
+            <I.Compress size={14} />
+            Сжать контекст
+          </button>
+        )}
       </div>
     </div>
   );
@@ -963,7 +974,6 @@ export function Composer(p: Props) {
                 }}
               />
               <div className="menu-sep" />
-              <div className="menu-note">Чем глубже размышления, тем точнее ответ, но дольше ожидание.</div>
               {REASONING_LEVELS.map((l) => (
                 <Option
                   key={l.id}
@@ -991,8 +1001,18 @@ export function Composer(p: Props) {
             </>
           )}
         </Chip>
+        <button
+          className="memory-btn"
+          role="switch"
+          aria-label="Память"
+          aria-checked={p.memoryOn}
+          disabled={p.streaming}
+          onClick={() => p.onMemoryChange(!p.memoryOn)}
+        >
+          <I.BrainToggle size={18} off={!p.memoryOn} />
+        </button>
         <GpuMeter {...p.gpu} />
-        <ContextRing parts={p.context.parts} size={p.contextSize} onCompact={p.onCompact} />
+        <ContextMeter parts={p.context.parts} size={p.contextSize} onCompact={p.onCompact} />
       </div>
     </div>
   );

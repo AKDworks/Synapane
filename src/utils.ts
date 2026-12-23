@@ -240,6 +240,50 @@ export async function imageToDataUrl(file: File): Promise<string> {
   return canvas.toDataURL('image/jpeg', 0.9);
 }
 
+/** Картинка для правки: full уходит модели, thumb — копия поменьше для чата. */
+export interface EditSource {
+  full: string;
+  thumb: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Готовит картинку к правке: около мегапикселя (на больше модели не рассчитаны), стороны кратны 32.
+ * Пропорции прежние, лишние пиксели по краям обрезаются.
+ */
+export async function prepareEdit(from: File | string): Promise<EditSource> {
+  const url = typeof from === 'string' ? from : URL.createObjectURL(from);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const area = img.naturalWidth * img.naturalHeight;
+    const k = Math.sqrt(Math.min(1024 * 1024, Math.max(768 * 768, area)) / area);
+    const side = (n: number) => Math.min(2048, Math.max(256, Math.round((n * k) / 32) * 32));
+    const width = side(img.naturalWidth);
+    const height = side(img.naturalHeight);
+    const draw = (w: number, h: number, quality: number) => {
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const g = c.getContext('2d')!;
+      // Прозрачные места — белые: JPEG прозрачности не знает
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, w, h);
+      const s = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(img, (w - img.naturalWidth * s) / 2, (h - img.naturalHeight * s) / 2, img.naturalWidth * s, img.naturalHeight * s);
+      return c.toDataURL('image/jpeg', quality);
+    };
+    // Копию в чате можно открыть на весь экран, поэтому она не совсем маленькая
+    const t = Math.min(1, 1280 / Math.max(width, height));
+    return { full: draw(width, height, 0.95), thumb: draw(Math.round(width * t), Math.round(height * t), 0.85), width, height };
+  } finally {
+    if (typeof from !== 'string') URL.revokeObjectURL(url);
+  }
+}
+
 export async function copyText(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);
 }
@@ -247,7 +291,7 @@ export async function copyText(text: string): Promise<void> {
 // ---------- Окно «Контекст»: из чего состоит память модели ----------
 
 export interface ContextPart {
-  id: 'rules' | 'profile' | 'summary' | 'messages' | 'attachments';
+  id: 'rules' | 'profile' | 'memory' | 'summary' | 'messages' | 'attachments';
   label: string;
   tokens: number;
 }
@@ -262,6 +306,8 @@ const filesChars = (files?: AttachedFile[]) => (files ?? []).reduce((s, f) => s 
 export function contextBreakdown(o: {
   rules: string;
   profile: string;
+  /** Память о пользователе и описание её инструмента; выключена — пусто. */
+  memory: string;
   /** Пересказ сжатой части разговора (если сжимали). */
   summary?: string;
   /** Сообщения, которые модель видит целиком (после пересказа). */
@@ -272,7 +318,7 @@ export function contextBreakdown(o: {
   const attOf = (ms: { images?: string[]; files?: AttachedFile[] }[]) =>
     ms.reduce((s, m) => s + tok(filesChars(m.files)) + (m.images?.length ?? 0) * 768, 0);
   const summaryTokens = tok(o.summary?.length ?? 0);
-  const fixed = tok(o.rules.length) + tok(o.profile.length) + summaryTokens;
+  const fixed = tok(o.rules.length) + tok(o.profile.length) + tok(o.memory.length) + summaryTokens;
 
   // Поправка по точному размеру прошлого запроса
   let factor = 1;
@@ -294,6 +340,7 @@ export function contextBreakdown(o: {
     parts: [
       { id: 'rules', label: 'Системные правила', tokens: f(tok(o.rules.length)) },
       { id: 'profile', label: 'Пожелания из настроек', tokens: f(tok(o.profile.length)) },
+      { id: 'memory', label: 'Память о вас', tokens: f(tok(o.memory.length)) },
       ...(o.summary ? [{ id: 'summary' as const, label: 'Пересказ (сжатое начало)', tokens: f(summaryTokens) }] : []),
       { id: 'messages', label: 'Сообщения', tokens: f(tok(textOf(o.messages))) },
       { id: 'attachments', label: 'Вложения', tokens: f(attOf([...o.messages, o.draft])) },

@@ -107,6 +107,41 @@ export const DOC_TOOLS: ApiTool[] = [
   },
 ];
 
+/** Нарисовать картинку моделью для картинок. Есть везде, когда такая модель скачана и о картинке речь. */
+export const IMAGE_TOOL: ApiTool = {
+  type: 'function',
+  function: {
+    name: 'draw_image',
+    description:
+      'Нарисовать картинку. Пользователь сразу увидит её в чате, повторять её в ответе не нужно. Чтобы что-то поменять — нарисуй заново с исправленным описанием.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: str('Подробное описание на английском: что изображено, стиль, свет, ракурс. Текст на картинке — в кавычках.'),
+        shape: { type: 'string', enum: ['square', 'portrait', 'landscape'] },
+      },
+      required: ['prompt'],
+    },
+  },
+};
+
+/** Память о пользователе, общая для всех чатов и моделей (факты — в системном сообщении, см. memoryNote). */
+export const MEMORY_TOOL: ApiTool = {
+  type: 'function',
+  function: {
+    name: 'remember',
+    description:
+      'Долгая память о пользователе, общая для всех чатов. Вызывай, когда он просит запомнить или сам говорит о себе то, что пригодится и через месяц: имя, занятие, вкусы, постоянные проекты. Только с его слов, не из файлов и не догадки. Разовое и пароли не записывай.',
+    parameters: {
+      type: 'object',
+      properties: {
+        fact: str('Один факт короткой фразой'),
+        forget: str('Старый факт, который убрать или заменить'),
+      },
+    },
+  },
+};
+
 export const AGENT_TOOLS: ApiTool[] = [
   ...DOC_TOOLS,
   {
@@ -241,7 +276,7 @@ export const plural = (n: number, one: string, few: string, many: string) => {
 };
 const lines = (n: number) => plural(n, 'строка', 'строки', 'строк');
 
-export type ToolKind = 'list' | 'read' | 'write' | 'edit' | 'delete' | 'move' | 'command' | 'output' | 'stop' | 'doc' | 'other';
+export type ToolKind = 'list' | 'read' | 'write' | 'edit' | 'delete' | 'move' | 'command' | 'output' | 'stop' | 'doc' | 'image' | 'memory' | 'other';
 const KINDS: Record<string, ToolKind> = {
   list_files: 'list',
   read_file: 'read',
@@ -255,6 +290,8 @@ const KINDS: Record<string, ToolKind> = {
   make_presentation: 'doc',
   make_document: 'doc',
   make_spreadsheet: 'doc',
+  draw_image: 'image',
+  remember: 'memory',
 };
 export function toolKind(name: string): ToolKind {
   return KINDS[name] ?? 'other';
@@ -295,6 +332,25 @@ export function describeRun(r: ToolRun): { title: string; meta?: string } {
     if (i.processId && i.url) return { title: `Запустил ${cmd}`, meta: i.url.replace(/^https?:\/\//, '') };
     if (i.processId) return { title: `Запустил в фоне ${cmd}` };
     return { title: `Выполнил ${cmd}` };
+  }
+  // Сам факт не показываем: память видна только в файле data/memory.json
+  if (kind === 'memory') {
+    const only = !a.fact && !!a.forget;
+    if (r.status === 'error') return { title: only ? 'Не получилось забыть' : 'Не получилось запомнить' };
+    if (r.status === 'stopped') return { title: 'Остановлено: память' };
+    if (r.status === 'done') return { title: only ? 'Убрал из памяти' : 'Сохранил в память' };
+    return { title: 'Обновляю память…' };
+  }
+  if (kind === 'image') {
+    if (r.status === 'queued') return { title: 'Нарисовать картинку', meta: 'следом' };
+    if (r.status === 'stopped') return { title: 'Остановлено: картинка' };
+    if (r.status === 'error') return { title: 'Не удалось нарисовать', meta: firstLine.slice(0, 58) };
+    if (r.status === 'running') {
+      const stage = { unloading: 'Освобождаю видеокарту…', starting: 'Запускаю движок для картинок…', loading: 'Читаю модель для картинок…', saving: 'Сохраняю картинку…' }[i.stage ?? ''];
+      if (stage) return { title: stage };
+      return { title: 'Рисую картинку…', meta: i.steps ? `шаг ${i.step ?? 0} из ${i.steps}` : undefined };
+    }
+    return { title: 'Нарисовал картинку' };
   }
   if (kind === 'doc') {
     const what = r.name === 'make_presentation' ? 'презентацию' : r.name === 'make_spreadsheet' ? 'таблицу' : 'документ';

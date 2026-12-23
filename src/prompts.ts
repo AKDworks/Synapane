@@ -53,6 +53,11 @@ export function identityNote(modelName: string): string {
   return `Ты — языковая модель ${modelName}, запущенная локально на компьютере пользователя через llama.cpp. Если спросят, какая ты модель, называй именно это имя. Обращайся к пользователю на «вы».`;
 }
 
+/** Что модель помнит о пользователе из прошлых разговоров. */
+export function memoryNote(facts: string[]): string {
+  return `Память о пользователе из прошлых чатов. Учитывай, когда это к месту, просто так не упоминай:\n${facts.map((f) => '- ' + f).join('\n')}`;
+}
+
 /** Текущая версия артефакта после правок: модель видит в истории только исходник и сами правки. */
 export function currentArtifactNote(a: { title: string; version?: number; lang: string; code: string }): string {
   return `Текущая версия артефакта «${a.title}» (v${a.version}) — правки делай относительно неё:\n${F}${a.lang}\n${a.code}\n${F}`;

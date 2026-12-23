@@ -2,14 +2,15 @@
  * Запуск и остановка llama-server (движок, который крутит модель).
  * Если модель уже запущена кем-то другим (например, старым .bat) — просто пользуемся ею и не выключаем.
  */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { ModelStatus } from '../src/api/types.ts';
-import { ggufContextLength } from './gguf.ts';
+import { ggufCaps, ggufContextLength } from './gguf.ts';
+import { engineSuits, gpuMemory, gpuSummary, windowsCounters } from './gpu.ts';
 
 export interface LlamaConfig {
   /** Путь к llama-server.exe */
@@ -28,30 +29,8 @@ export interface LlamaConfig {
   args: string[];
 }
 
-/**
- * Видеокарта почти заполнена? (Только NVIDIA: спрашиваем nvidia-smi; нет его — считаем, что всё в порядке.)
- * Windows, когда видеопамяти не хватает, не выдаёт ошибку, а подкачивает её из обычной памяти —
- * и весь компьютер начинает тормозить. Поэтому после запуска с увеличенной памятью проверяем запас.
- */
-export function gpuNearlyFull(): boolean {
-  const m = gpuMemory();
-  return !!m && m.used > m.total * 0.95;
-}
-
-/** Сколько видеопамяти занято и сколько всего, МБ (первая видеокарта NVIDIA). Нет nvidia-smi — null. */
-export function gpuMemory(): { used: number; total: number } | null {
-  try {
-    const out = execFileSync('nvidia-smi', ['--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000,
-    });
-    const [used, total] = out.trim().split(/\r?\n/)[0].split(',').map((x) => Number(x.trim()));
-    return used >= 0 && total > 0 ? { used, total } : null;
-  } catch {
-    return null;
-  }
-}
+/** Модель заняла в видеокарте меньше — значит, она там не работает, МБ. */
+const ON_GPU_MIN = 300;
 
 /** «Qwen4-35B-A3B-Heretic-IQ3_M.gguf» → «Qwen4 35B A3B Heretic» */
 export function prettyModelName(file: string): string {
@@ -85,6 +64,8 @@ export class Llama {
   /** Видеопамять до запуска модели и сколько модель заняла (МБ): разница «до» и «после». */
   private gpuBefore?: number;
   modelMb?: number;
+  /** Видеокарта есть, но модель целиком работает на процессоре (движок не подошёл, старый драйвер…). */
+  onCpu = false;
   private waking: Promise<void> | null = null;
 
   private cfg: LlamaConfig;
@@ -180,8 +161,9 @@ export class Llama {
       args.push('--cache-type-k', 'q8_0', '--cache-type-v', 'q8_0');
     }
 
-    this.gpuBefore = gpuMemory()?.used;
+    this.gpuBefore = (await gpuMemory())?.used;
     this.modelMb = undefined;
+    this.onCpu = false;
     const log = fs.createWriteStream(this.logFile);
     log.write(`> ${this.cfg.server} ${args.join(' ')}\n\n`);
     this.spawned = true;
@@ -247,21 +229,50 @@ export class Llama {
     } catch {
       // Старые версии llama-server без /props — берём из настроек
     }
+    if (spawned) await this.checkGpu();
     this.status = {
       state: 'ready',
       model: name || prettyModelName(this.cfg.model),
       contextSize,
       baseContextSize: this.cfg.contextSize,
       ...(maxContextSize ? { maxContextSize } : {}),
+      ...(ggufCaps(this.cfg.model)?.tools === false ? { noTools: true } : {}),
       ...(this.notice ? { notice: this.notice } : {}),
     };
-    if (spawned && this.gpuBefore !== undefined) {
-      const after = gpuMemory()?.used;
-      if (after !== undefined && after > this.gpuBefore) this.modelMb = after - this.gpuBefore;
-    }
     if (spawned) {
       await fsp.writeFile(this.stateFile, JSON.stringify({ lastLoadMs: Date.now() - this.startedAt })).catch(() => {});
     }
+  }
+
+  /**
+   * Сколько модель заняла в видеокарте. Не заняла ничего — llama-server молча считает всё на процессоре,
+   * и ответы идут в разы медленнее: говорим об этом и почему.
+   */
+  private async checkGpu() {
+    const g = gpuSummary();
+    const pid = this.child?.pid;
+    if (!g || !pid) return;
+    const m = await gpuMemory(pid);
+    if (!m) return;
+    const grown = m.used - (this.gpuBefore ?? m.used);
+    let own: number | undefined = m.pidMb ?? grown;
+    // У NVIDIA считаем по разнице «до» и «после»; она мала — переспрашиваем Windows про сам процесс
+    if (m.pidMb === undefined && grown < ON_GPU_MIN) own = (await windowsCounters(pid))?.pidMb;
+    if (own === undefined) return;
+    if (own >= ON_GPU_MIN) {
+      this.modelMb = own;
+      return;
+    }
+    // Человек сам велел работать на процессоре
+    if (/(-ngl|--gpu-layers|--n-gpu-layers) 0\b|(-dev|--device) none/.test(this.cfg.args.join(' '))) return;
+    this.onCpu = true;
+    this.notice ??=
+      'Модель работает на процессоре, поэтому отвечает медленно. ' +
+      (!engineSuits(this.cfg.server)
+        ? `Установленный llama.cpp не подходит для ${g.name}: скачайте другой в настройках, раздел «Модель и llama-server».`
+        : m.total - m.used < 1500
+          ? 'Видеопамять занята другими программами.'
+          : `Обновите драйвер видеокарты ${g.name}.`);
   }
 
   private fail(message: string, details?: string) {
@@ -317,6 +328,7 @@ export class Llama {
     this.child = null;
     this.tail = [];
     this.modelMb = undefined;
+    this.onCpu = false;
   }
 
   /**
@@ -346,6 +358,7 @@ export class Llama {
       baseContextSize: this.cfg.contextSize,
       asleep: true,
       idle: true,
+      ...(ggufCaps(this.cfg.model)?.tools === false ? { noTools: true } : {}),
     };
   }
 

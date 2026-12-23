@@ -1,12 +1,13 @@
 /*
- * Первоначальная настройка: найти llama-server и модели на компьютере, узнать видеокарту.
+ * Первоначальная настройка: найти llama-server и модели на компьютере.
  * Ищем только в обычных местах и неглубоко — быстро и без обхода всего диска.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SetupModel } from '../src/api/types.ts';
-import { ggufContextLength } from './gguf.ts';
+import { ggufCaps, ggufContextLength } from './gguf.ts';
+import { engineSuits } from './gpu.ts';
 import { prettyModelName } from './llama.ts';
 
 const exists = (p: string | undefined | null): p is string => !!p && fs.existsSync(p) && fs.statSync(p).isFile();
@@ -32,12 +33,12 @@ function rootDirs(): string[] {
 /** llama-server.exe в папке или на один уровень глубже (D:\Qwen4 → D:\Qwen4\llama\llama-server.exe). */
 function serverIn(dir: string): string | null {
   const direct = path.join(dir, 'llama-server.exe');
-  if (exists(direct)) return direct;
+  if (exists(direct) && engineSuits(direct)) return direct;
   try {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!e.isDirectory()) continue;
       const p = path.join(dir, e.name, 'llama-server.exe');
-      if (exists(p)) return p;
+      if (exists(p) && engineSuits(p)) return p;
     }
   } catch {
     // нет доступа
@@ -45,9 +46,12 @@ function serverIn(dir: string): string | null {
   return null;
 }
 
-/** Ищем llama-server.exe: сначала то, что уже записано в настройках, потом обычные места. */
+/**
+ * Ищем llama-server.exe: сначала то, что уже записано в настройках, потом обычные места.
+ * Сборку, которая не работает с этой видеокартой, пропускаем: мастер предложит скачать подходящую.
+ */
 export function findServer(current?: string, extra: string[] = []): string | null {
-  if (exists(current)) return current;
+  if (exists(current) && engineSuits(current)) return current;
   // Скачанный мастером (data/llama.cpp)
   for (const d of extra) {
     const found = fs.existsSync(d) ? serverIn(d) : null;
@@ -62,7 +66,7 @@ export function findServer(current?: string, extra: string[] = []): string | nul
       stdio: ['ignore', 'pipe', 'ignore'], // «не удаётся найти» — не ошибка, в журнал не пишем
     });
     const first = out.split(/\r?\n/).find((l) => l.trim());
-    if (exists(first?.trim())) return first!.trim();
+    if (exists(first?.trim()) && engineSuits(first!.trim())) return first!.trim();
   } catch {
     // нет в PATH
   }
@@ -116,8 +120,10 @@ function modelBytes(file: string): number {
 /** Модели .gguf в папке: без mmproj (это «глаза» модели, не сама модель) и без второй и дальше частей разбитых файлов. */
 export function modelsIn(dir: string): SetupModel[] {
   try {
-    return fs
-      .readdirSync(dir)
+    const names = fs.readdirSync(dir);
+    // «Глаза» подключаем к модели, только если такой файл рядом один (см. mmprojNear)
+    const vision = names.filter((n) => /mmproj.*\.gguf$/i.test(n)).length === 1;
+    return names
       .filter((n) => /\.gguf$/i.test(n) && !/mmproj/i.test(n) && !LORA.test(n) && !/-0000[2-9]-of-\d+\.gguf$/i.test(n))
       .map((n) => {
         const p = path.join(dir, n);
@@ -128,6 +134,8 @@ export function modelsIn(dir: string): SetupModel[] {
           name: prettyModelName(n),
           sizeMb: Math.round(modelBytes(p) / 1048576),
           ...(maxContext ? { maxContext } : {}),
+          ...ggufCaps(p),
+          vision,
           ...(lora ? { lora } : {}),
         };
       })
@@ -153,18 +161,3 @@ export function findModels(model: string | null, server: string | null, download
   return [...dirs].flatMap(modelsIn).filter((m) => !seen.has(m.path.toLowerCase()) && seen.add(m.path.toLowerCase()));
 }
 
-/** Название и объём видеокарты (первая NVIDIA). */
-export function gpuSummary(): { name: string; totalMb: number } | null {
-  try {
-    const out = execFileSync('nvidia-smi', ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000,
-    });
-    const [name, total] = out.trim().split(/\r?\n/)[0].split(',').map((x) => x.trim());
-    const totalMb = Number(total);
-    return name && totalMb > 0 ? { name, totalMb } : null;
-  } catch {
-    return null;
-  }
-}

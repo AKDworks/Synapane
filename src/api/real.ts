@@ -100,6 +100,15 @@ export const realApi: SynapaneApi = {
   setLora: (on) =>
     call('/api/model/lora', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ on }) }),
   getVoiceModels: () => call('/api/voice/models'),
+  getImageModels: () => call('/api/images/models'),
+  hush: (on) => call('/api/voice/hush', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ on }), keepalive: true }),
+  drawImage: async (prompt, shape, label, edit) =>
+    (await call<{ id: string }>('/api/images/draw', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt, shape, label, edit }) })).id,
+  getImageJob: (id) => call(`/api/images/jobs/${enc(id)}`),
+  cancelImageJob: (id) => call(`/api/images/jobs/${enc(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  listImages: () => call('/api/images'),
+  deleteImage: (id) => call(`/api/images/${enc(id)}`, { method: 'DELETE', headers: { 'content-type': 'application/json' } }),
+  imageUrl: (id) => `/api/images/file/${enc(id)}.png`,
   transcribe: async (samples) =>
     (
       await call<{ text: string }>('/api/voice/transcribe', {
@@ -112,6 +121,8 @@ export const realApi: SynapaneApi = {
     call('/api/model/reveal', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
   cancelDownload: (id) =>
     call('/api/setup/download/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }),
+  discardDownload: (id) =>
+    call('/api/setup/download/discard', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }),
   retryStart: () => call('/api/retry', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   getGpu: () => call<GpuInfo | null>('/api/gpu').catch(() => null),
   unloadModel: () =>
@@ -121,6 +132,11 @@ export const realApi: SynapaneApi = {
     call('/api/open-browser', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   openFile: (folder, path, reveal) =>
     call('/api/files/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ folder, path, reveal }) }),
+  getMemory: async () => (await call<{ facts: string[] }>('/api/memory')).facts,
+  remember: (args) =>
+    call('/api/memory', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args) }),
+  clearMemory: () => del('/api/memory'),
+
   docsFolder: async () =>
     (await call<{ path: string }>('/api/files/docs-folder', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).path,
   undoTurn: (turn) =>
@@ -133,6 +149,10 @@ export const realApi: SynapaneApi = {
       body: JSON.stringify({ folder, name, args, turn: opts?.turn }),
       signal: opts?.signal,
     }),
+
+  checkUpdate: () => call('/api/update/check', { method: 'POST' }),
+  startUpdate: () => call('/api/update', { method: 'POST' }),
+  getUpdate: () => call('/api/update'),
 
   getSettings: async () => withDefaults(await call('/api/settings')),
   saveSettings: (s) => put('/api/settings', s),

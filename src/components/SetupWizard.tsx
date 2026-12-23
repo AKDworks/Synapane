@@ -5,13 +5,34 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { quantOf } from '../api/logic';
 import * as I from '../icons';
-import { api, CONTEXT_SCALES, type ContextScale, type DownloadState, type SetupInfo, type SetupModel, type VoiceModel } from '../api';
+import { api, CONTEXT_SCALES, type ContextScale, type DownloadState, type ImageModel, type ModelCaps, type SetupInfo, type SetupModel, type VoiceModel } from '../api';
 import { Logo } from './Logo';
 import { ModelLogo, familyOf } from './ModelLogo';
 
 type Step = 'open' | 'server' | 'model' | 'memory' | 'voice' | 'name';
 const STEPS: Step[] = ['open', 'server', 'model', 'memory', 'voice', 'name'];
 type Scale = ContextScale;
+
+/** Список карточек с прокруткой внутри: край, за которым есть ещё карточки, плавно растворяется. */
+function SetupList({ children, ...rest }: { children: ReactNode; role?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edge, setEdge] = useState('');
+  const check = () => {
+    const e = ref.current;
+    if (e) setEdge((e.scrollTop > 2 ? ' up' : '') + (e.scrollTop + e.clientHeight < e.scrollHeight - 2 ? ' down' : ''));
+  };
+  // После каждой отрисовки (список пришёл, началась загрузка) и при смене размера окна
+  useEffect(check);
+  useEffect(() => {
+    window.addEventListener('resize', check);
+    return () => window.removeEventListener('resize', check);
+  }, []);
+  return (
+    <div className={'setup-choices setup-list' + edge} ref={ref} onScroll={check} {...rest}>
+      {children}
+    </div>
+  );
+}
 
 export const gb = (mb: number) => (mb / 1024).toFixed(1).replace('.', ',');
 
@@ -29,7 +50,50 @@ export function FitLabel({ name, sizeMb, info }: { name: string; sizeMb: number;
   const moe = /\bA\d+(\.\d+)?B\b/i.test(name);
   // Остаток модели помещается в оперативную память с запасом для Windows и программ
   if (moe && sizeMb * 1.05 <= info.gpu.totalMb + info.ramMb * 0.6) return <span className="setup-fit ok">Частично в ОЗУ, скорость сохраняется</span>;
+  if (sizeMb > info.gpu.totalMb + info.ramMb * 0.9) return <span className="setup-fit slow">Не хватит памяти</span>;
+  // На процессоре остаётся больше трети обычной модели — ответы идут по паре слов в секунду
+  if (!moe && info.gpu.totalMb - 900 < sizeMb * 0.63) return <span className="setup-fit slow">В основном в ОЗУ, будет медленно</span>;
   return <span className="setup-fit slow">Превышает видеопамять, скорость ниже</span>;
+}
+
+const Tags = ({ list }: { list: (string | false | undefined)[] }) => (
+  <span className="model-tags">
+    {list.filter(Boolean).map((t) => (
+      <span key={t as string} className="model-tag">
+        {t}
+      </span>
+    ))}
+  </span>
+);
+
+/** Метки «что умеет модель» на карточке языковой модели. */
+export function CapTags({ m }: { m: ModelCaps }) {
+  const k = m.maxContext ? Math.round(m.maxContext / 1024) : 0;
+  return (
+    <Tags
+      list={[
+        m.vision ? 'Видит картинки' : 'Только текст',
+        m.thinking && 'Размышляет',
+        m.tools && 'Инструменты',
+        !!k && `Контекст до ${k >= 1000 ? `${Math.round(k / 1024)} млн` : `${k} тыс.`}`,
+      ]}
+    />
+  );
+}
+
+/** То же для модели, которая рисует. */
+export function ImageDesc({ v }: { v: ImageModel }) {
+  return (
+    <>
+      <span className="model-desc">{v.desc}</span>
+      <span className="model-meta">
+        {v.author} · {gb(v.sizeMb)} ГБ
+        {v.fits !== undefined &&
+          (v.fits ? <span className="setup-fit ok">Полностью в видеопамяти</span> : <span className="setup-fit slow">Частично в ОЗУ, рисует медленнее</span>)}
+      </span>
+      <Tags list={['Рисует', v.edit && 'Меняет готовые картинки', v.lettering && 'Пишет текст']} />
+    </>
+  );
 }
 
 /** Карточка-вариант: значок, название, строка пояснения, отметка справа. */
@@ -91,6 +155,7 @@ export function DownloadRow({
   job,
   onStart,
   onStop,
+  onCancel,
 }: {
   title: string;
   desc: ReactNode;
@@ -100,6 +165,8 @@ export function DownloadRow({
   job?: DownloadState;
   onStart: () => void;
   onStop: () => void;
+  /** Отменить: остановить и удалить скачанное. */
+  onCancel?: () => void;
 }) {
   const running = job?.state === 'running';
   const started = running || job?.state === 'stopped' || (job?.state === 'error' && job.doneMb > 0);
@@ -132,6 +199,11 @@ export function DownloadRow({
       <button className="btn small" onClick={running ? onStop : onStart}>
         {running ? 'Стоп' : started ? 'Продолжить' : 'Скачать'}
       </button>
+      {started && onCancel && (
+        <button className="icon-btn small" aria-label="Отменить загрузку" onClick={onCancel}>
+          <I.Close size={16} />
+        </button>
+      )}
     </div>
   );
 }
@@ -178,7 +250,11 @@ export function useDownloads(initial: DownloadState[] | undefined, onDone: (d: D
     api.cancelDownload(id).catch(() => {});
     setJobs((j) => (j[id] ? { ...j, [id]: { ...j[id], state: 'stopped' } } : j));
   };
-  return { jobs, start, stop, error };
+  const discard = (id: string) => {
+    setJobs(({ [id]: _gone, ...rest }) => rest);
+    api.discardDownload(id).catch((e) => setError((e as Error).message));
+  };
+  return { jobs, start, stop, discard, error };
 }
 
 export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel?: () => void }) {
@@ -220,7 +296,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
   }, []);
 
   // Скачалось: llama-server — сразу выбран; модель — в список и выбрана, если ещё ничего не выбрано
-  const { jobs, start: startDownload, stop: stopDownload, error: dlError } = useDownloads(info?.downloads, (d) => {
+  const { jobs, start: startDownload, stop: stopDownload, discard: discardDownload, error: dlError } = useDownloads(info?.downloads, (d) => {
     if (d.id === 'server') return setServer(d.path);
     if (voices.some((v) => v.id === d.id)) {
       setVoices((l) => l.map((v) => (v.id === d.id ? { ...v, path: d.path } : v)));
@@ -341,10 +417,11 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                 ) : (
                   <DownloadRow
                     title="llama.cpp"
-                    desc={info.gpu ? `Официальная сборка для ${info.gpu.name.replace(/^NVIDIA (GeForce )?/, "")}` : 'Официальная сборка для вашего компьютера'}
+                    desc={info.gpu ? `Официальная сборка для ${info.gpu.name.replace(/^(NVIDIA (GeForce )?|AMD )/, "")}` : 'Официальная сборка для вашего компьютера'}
                     job={jobs.server}
                     onStart={() => startDownload('server')}
                     onStop={() => stopDownload('server')}
+                    onCancel={() => discardDownload('server')}
                   />
                 )}
                 <button className="btn setup-pick" disabled={picking} onClick={() => pickFile('server')}>
@@ -357,7 +434,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
             {step === 'model' && (
               <>
                 <h1>Модель</h1>
-                <div className="setup-choices setup-models">
+                <SetupList>
                 {models.length > 0 && (
                   <div className="setup-choices" role="radiogroup">
                     {models.map((m) => {
@@ -396,17 +473,19 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                                 {gb(c.sizeMb)} ГБ{c.quant && ` · ${c.quant}`}
                                 <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
                               </span>
+                              <CapTags m={c} />
                             </>
                           }
                           job={jobs[c.id]}
                           onStart={() => startDownload(c.id)}
                           onStop={() => stopDownload(c.id)}
+                          onCancel={() => discardDownload(c.id)}
                         />
                       );
                     })}
                   </>
                 )}
-                </div>
+                </SetupList>
                 <button className="btn setup-pick" disabled={picking} onClick={() => pickFile('model')}>
                   <I.Folder size={15} />
                   {models.length ? 'Выбрать файл .gguf' : 'У меня уже есть — выбрать файл .gguf'}
@@ -420,9 +499,9 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                 <p className="setup-lead">
                   {info.gpu
                     ? `${info.gpu.name} · ${gb(info.gpu.totalMb)} ГБ видеопамяти`
-                    : 'Видеокарту NVIDIA не нашёл — советую обычный размер.'}
+                    : 'Отдельную видеокарту не нашёл, советую обычный размер.'}
                 </p>
-                <div className="setup-choices" role="radiogroup">
+                <SetupList role="radiogroup">
                   {CONTEXT_SCALES.map((n) => (
                     <Choice
                       key={n}
@@ -445,7 +524,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                       onClick={() => setScale(n)}
                     />
                   ))}
-                </div>
+                </SetupList>
               </>
             )}
 
@@ -453,7 +532,7 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
               <>
                 <h1>Модель для голоса</h1>
                 <p className="setup-lead">Для голосового ввода. Работает на процессоре, видеопамять не занимает.</p>
-                <div className="setup-choices setup-models">
+                <SetupList>
                   {voices.map((v) =>
                     v.path ? (
                       <Choice
@@ -477,10 +556,11 @@ export function SetupWizard({ onDone, onCancel }: { onDone: () => void; onCancel
                           setVoice(v.id);
                         }}
                         onStop={() => stopDownload(v.id)}
+                        onCancel={() => discardDownload(v.id)}
                       />
                     ),
                   )}
-                </div>
+                </SetupList>
               </>
             )}
 

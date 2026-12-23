@@ -1,3 +1,6 @@
+/*
+ * Что написано в заголовке файла модели .gguf: предел памяти и что модель умеет.
+ */
 /**
  * Сколько памяти (контекста) модель держит по замыслу авторов — из заголовка файла .gguf
  * («<архитектура>.context_length»). Больше этого ставить нет смысла: модель начинает путаться.
@@ -18,7 +21,7 @@ export function ggufContextLength(file: string): number | null {
   if (cache.has(key)) return cache.get(key)!;
   let result: number | null = null;
   try {
-    result = read(file);
+    result = read(file, 4).context;
   } catch {
     result = null;
   }
@@ -26,20 +29,49 @@ export function ggufContextLength(file: string): number | null {
   return result;
 }
 
+const capsCache = new Map<string, { tools: boolean; thinking: boolean } | null>();
+
+/**
+ * Умеет ли модель вызывать инструменты и размышлять: это видно по её шаблону разговора. Он лежит после
+ * списка слов, поэтому читаем начало файла всё большими кусками, пока не найдём. null — шаблона нет.
+ */
+export function ggufCaps(file: string): { tools: boolean; thinking: boolean } | null {
+  let key: string;
+  try {
+    const st = fs.statSync(file);
+    key = `${file}|${st.size}|${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
+  if (capsCache.has(key)) return capsCache.get(key)!;
+  let result: { tools: boolean; thinking: boolean } | null = null;
+  for (const mb of [12, 48]) {
+    try {
+      const { template } = read(file, mb, true);
+      if (template) result = { tools: /\btools\b/.test(template), thinking: /enable_thinking|<think|reasoning_content|<\|channel/.test(template) };
+      break;
+    } catch {
+      // не хватило прочитанного — берём кусок побольше
+    }
+  }
+  capsCache.set(key, result);
+  return result;
+}
+
 // Типы значений в заголовке GGUF и их размер в байтах (строки и массивы — отдельно)
 const SIZES: Record<number, number> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
-function read(file: string): number | null {
-  // Нужные ключи лежат в самом начале, до списка слов токенизатора
+/** Предел памяти лежит в самом начале, до списка слов; шаблон разговора (withTemplate) — после него. */
+function read(file: string, mb: number, withTemplate = false): { context: number | null; template?: string } {
   const fd = fs.openSync(file, 'r');
-  const buf = Buffer.alloc(4 * 1024 * 1024);
+  const buf = Buffer.alloc(mb * 1024 * 1024);
   let len: number;
   try {
     len = fs.readSync(fd, buf, 0, buf.length, 0);
   } finally {
     fs.closeSync(fd);
   }
-  if (len < 24 || buf.toString('latin1', 0, 4) !== 'GGUF') return null;
+  if (len < 24 || buf.toString('latin1', 0, 4) !== 'GGUF') return { context: null };
   let pos = 8;
   pos += 8; // число тензоров
   const kvCount = Number(buf.readBigUInt64LE(pos));
@@ -95,11 +127,14 @@ function read(file: string): number | null {
     need(4);
     const type = buf.readUInt32LE(pos);
     pos += 4;
-    if (k === 'general.architecture' && type === 8) arch = str();
+    if (withTemplate) {
+      if (k === 'tokenizer.chat_template' && type === 8) return { context: null, template: str() };
+      skip(type);
+    } else if (k === 'general.architecture' && type === 8) arch = str();
     else if (k.endsWith('.context_length') && (k === `${arch}.context_length` || !arch) && type in SIZES && type !== 6 && type !== 12) {
       const v = num(type);
-      return v > 0 ? v : null;
+      return { context: v > 0 ? v : null };
     } else skip(type);
   }
-  return null;
+  return { context: null };
 }

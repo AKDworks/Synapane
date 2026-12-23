@@ -3,6 +3,7 @@
  * Чтобы заменить иконку — поменяй имя справа (P.Имя). Все иконки: https://phosphoricons.com
  * Файлы иконок лежат в проекте, из интернета ничего не грузится.
  */
+import { useId } from 'react';
 import * as P from '@phosphor-icons/react';
 
 export interface IconProps {
@@ -50,9 +51,28 @@ export const Chat = make(P.ChatCircle, 'Chat');
 export const Code = make(P.Code, 'Code');
 export const Shapes = make(P.Shapes, 'Shapes');
 export const Retry = make(P.ArrowClockwise, 'Retry');
+export const Update = make(P.ArrowsClockwise, 'Update');
+export const UpdateReady = make(P.ArrowCircleDown, 'UpdateReady');
 export const Prev = make(P.CaretLeft, 'Prev');
 export const Next = make(P.CaretRight, 'Next');
 export const Brain = make(P.Brain, 'Brain');
+/** «Память» под полем ввода: выключена — мозг перечёркнут (в наборе такого нет, черта как у их MicrophoneSlash). */
+export function BrainToggle({ size = 18, off }: { size?: number; off: boolean }) {
+  const id = useId();
+  const line = { x1: 48, y1: 40, x2: 208, y2: 216, pathLength: 1, strokeLinecap: 'round' as const };
+  return (
+    <svg width={size} height={size} viewBox="0 0 256 256" className={'brain-toggle' + (off ? ' off' : '')} aria-hidden="true">
+      <mask id={id} maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+        <rect width="256" height="256" fill="#fff" />
+        <line {...line} stroke="#000" strokeWidth="68" />
+      </mask>
+      <g mask={`url(#${id})`}>
+        <P.Brain size={256} weight="bold" />
+      </g>
+      <line {...line} stroke="currentColor" strokeWidth="24" />
+    </svg>
+  );
+}
 export const Caret = make(P.CaretDown, 'Caret');
 export const CaretRight = make(P.CaretRight, 'CaretRight');
 export const Download = make(P.DownloadSimple, 'Download');
@@ -80,7 +100,7 @@ export const Denied = make(P.Prohibit, 'Denied');
 export const Compress = make(P.ArrowsInSimple, 'Compress');
 
 // Видеокарта (окно под полем ввода)
-export const Gpu = make(P.Cpu, 'Gpu');
+export const Gpu = make(P.GraphicsCard, 'Gpu');
 export const Power = make(P.Power, 'Power');
 
 // Первоначальная настройка

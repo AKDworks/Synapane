@@ -1,11 +1,12 @@
-import { useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import * as I from '../icons';
 import type { ChatSummary, ProjectSummary } from '../api';
 import { SIDEBAR_MAX, SIDEBAR_MIN } from '../config';
 import { Logo } from './Logo';
 import { Presence, useDismiss } from './Overlays';
+import { checkForUpdate, useUpdate } from '../update';
 
-export type View = 'chat' | 'artifacts' | 'models';
+export type View = 'chat' | 'artifacts' | 'images' | 'models';
 
 interface Props {
   chats: ChatSummary[];
@@ -20,6 +21,8 @@ interface Props {
   onNewProjectFromFolder: () => void;
   onNewProjectBlank: () => void;
   currentId: string | null;
+  /** Открытый на странице «Изображения» чат рисования. */
+  imagesId: string | null;
   view: View;
   collapsed: boolean;
   width: number;
@@ -36,7 +39,13 @@ interface Props {
   /** «Придумать название»: модель называет чат по его началу. */
   onAutoTitle: (id: string) => void;
   onDelete: (id: string) => void;
+  /** Удалить сразу несколько выбранных чатов (App спросит подтверждение). */
+  onDeleteMany: (ids: string[]) => void;
   onSettings: () => void;
+  /** Вышла новая версия: показать её в настройках, там «Обновить» и «Что нового». */
+  onUpdateFound: () => void;
+  /** Короткое сообщение сверху. */
+  onNotice: (text: string) => void;
 }
 
 function NavItem({
@@ -61,9 +70,33 @@ function NavItem({
   );
 }
 
+/** Проверить обновление. Нашлось — значок становится оранжевым и открывает настройки, где его можно поставить. */
+function UpdateButton({ onFound, onNotice }: { onFound: () => void; onNotice: (text: string) => void }) {
+  const u = useUpdate();
+  const busy = u.phase === 'checking' || u.phase === 'working' || u.phase === 'restarting';
+  const found = !!u.info?.newer && !busy;
+  const click = async () => {
+    if (found || u.phase === 'working') return onFound();
+    const r = await checkForUpdate();
+    if (r.info?.newer) onFound();
+    else onNotice(r.error ?? `У вас последняя версия, ${r.info?.current}`);
+  };
+  return (
+    <button
+      className={'icon-btn update-btn' + (busy ? ' busy' : '') + (found ? ' found' : '')}
+      aria-label={found ? 'Обновить Synapane' : 'Проверить обновление'}
+      disabled={u.phase === 'checking' || u.phase === 'restarting'}
+      onClick={() => void click()}
+    >
+      {found ? <I.UpdateReady size={19} /> : <I.Update size={17} />}
+    </button>
+  );
+}
+
 function ChatItem({
   chat,
   active,
+  selected,
   onOpen,
   onRename,
   onPin,
@@ -73,7 +106,9 @@ function ChatItem({
 }: {
   chat: ChatSummary;
   active: boolean;
-  onOpen: () => void;
+  /** Выбран для удаления вместе с другими (Ctrl или Shift + клик). */
+  selected: boolean;
+  onOpen: (e: ReactMouseEvent) => void;
   onRename: (t: string) => void;
   onPin: () => void;
   onDownload: () => void;
@@ -118,8 +153,21 @@ function ChatItem({
   }
 
   return (
-    <div ref={ref} className={'chat-item' + (active ? ' active' : '') + (menu ? ' menu-open' : '')}>
-      <button className="chat-item-title" onClick={onOpen} onDoubleClick={() => setEditing(true)}>
+    <div ref={ref} data-id={chat.id} className={'chat-item' + (active ? ' active' : '') + (selected ? ' selected' : '') + (menu ? ' menu-open' : '')}>
+      <button
+        className="chat-item-title"
+        aria-pressed={selected || undefined}
+        // Shift+клик не должен выделять текст на странице
+        onMouseDown={(e) => {
+          if (!e.shiftKey) return;
+          e.preventDefault();
+          e.currentTarget.focus();
+        }}
+        onClick={onOpen}
+        onDoubleClick={(e) => !e.ctrlKey && !e.shiftKey && setEditing(true)}
+      >
+        {/* Чат рисования — со значком изображения */}
+        {chat.kind === 'images' && <I.ImageAdd size={14} className="chat-item-kind" />}
         {chat.title}
       </button>
       <button
@@ -144,14 +192,17 @@ function ChatItem({
           >
             <I.Rename size={14} /> Переименовать
           </button>
-          <button
-            onClick={() => {
-              setMenu(false);
-              onAutoTitle();
-            }}
-          >
-            <I.Thinking size={14} /> Придумать название
-          </button>
+          {/* Чату рисования название придумывать не нужно: модель чата загрузилась бы зря */}
+          {chat.kind !== 'images' && (
+            <button
+              onClick={() => {
+                setMenu(false);
+                onAutoTitle();
+              }}
+            >
+              <I.Thinking size={14} /> Придумать название
+            </button>
+          )}
           <button
             onClick={() => {
               setMenu(false);
@@ -306,11 +357,44 @@ function ProjectGroup({
   );
 }
 
+/** Раздел «Чаты» или «Изображения»: стрелка у заголовка сворачивает его, это запоминается. */
+function ChatSection({ title, storeKey, children }: { title: string; storeKey: string; children: ReactNode }) {
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(storeKey) === '1');
+  const toggle = () =>
+    setCollapsed((v) => {
+      localStorage.setItem(storeKey, v ? '0' : '1');
+      return !v;
+    });
+  return (
+    <div className={'chat-section' + (collapsed ? ' collapsed' : '')}>
+      <div className="section-head">
+        <button className="section-head-title" onClick={toggle} aria-expanded={!collapsed}>
+          {title}
+        </button>
+        <button
+          className="icon-btn small section-head-chevron"
+          aria-label={(collapsed ? 'Показать: ' : 'Скрыть: ') + title.toLowerCase()}
+          aria-expanded={!collapsed}
+          onClick={toggle}
+        >
+          <I.Chevron size={13} />
+        </button>
+      </div>
+      <div className="sidebar-project-collapse" aria-hidden={collapsed}>
+        <div className="sidebar-section-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export function Sidebar(p: Props) {
   // Чаты без проекта — по датам, как раньше; чаты проектов — под своими проектами
   // Закреплённые — отдельно сверху, из своих разделов они уходят
   const pinned = p.chats.filter((c) => c.pinned);
   const loose = p.chats.filter((c) => !c.pinned && (!c.projectId || !p.projects.some((x) => x.id === c.projectId)));
+  // Чаты рисования — своим разделом ниже обычных, чтобы картинки не засоряли список
+  const talks = loose.filter((c) => c.kind !== 'images');
+  const drawings = loose.filter((c) => c.kind === 'images');
   const [resizing, setResizing] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<string[]>(() => {
     try {
@@ -335,12 +419,48 @@ export function Sidebar(p: Props) {
       localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next));
       return next;
     });
+  // ---------- Выбор нескольких чатов: Ctrl+клик — по одному, Shift+клик — всё подряд ----------
+  const list = useRef<HTMLDivElement>(null);
+  const [picked, setPicked] = useState<string[]>([]);
+  /** От какого чата тянется выбор с Shift. */
+  const anchor = useRef<string | null>(null);
+  const selected = picked.filter((id) => p.chats.some((c) => c.id === id));
+  const clickChat = (id: string, e: ReactMouseEvent) => {
+    if (e.shiftKey) {
+      // Порядок — как на экране; свёрнутые разделы пропускаем
+      const order = [...(list.current?.querySelectorAll<HTMLElement>('.chat-item[data-id]') ?? [])]
+        .filter((el) => !el.closest('[aria-hidden="true"]'))
+        .map((el) => el.dataset.id!);
+      const to = order.indexOf(id);
+      const from = anchor.current ? order.indexOf(anchor.current) : -1;
+      const range = from < 0 ? [id] : order.slice(Math.min(from, to), Math.max(from, to) + 1);
+      if (from < 0) anchor.current = id;
+      return setPicked(e.ctrlKey ? [...new Set([...selected, ...range])] : range);
+    }
+    anchor.current = id;
+    if (e.ctrlKey) return setPicked(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+    setPicked([]);
+    p.onOpen(id);
+  };
+  useEffect(() => {
+    if (!selected.length) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      const el = e.target as HTMLElement;
+      if (document.querySelector('.modal') || el.closest?.('input, textarea, [contenteditable]')) return;
+      if (e.key === 'Escape') setPicked([]);
+      else if (e.key === 'Delete') p.onDeleteMany(selected);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   const chatItem = (c: ChatSummary) => (
     <ChatItem
       key={c.id}
       chat={c}
-      active={p.view === 'chat' && c.id === p.currentId}
-      onOpen={() => p.onOpen(c.id)}
+      active={c.kind === 'images' ? p.view === 'images' && c.id === p.imagesId : p.view === 'chat' && c.id === p.currentId}
+      selected={selected.includes(c.id)}
+      onOpen={(e) => clickChat(c.id, e)}
       onRename={(t) => p.onRename(c.id, t)}
       onPin={() => p.onPin(c.id)}
       onDownload={() => p.onDownload(c.id)}
@@ -397,10 +517,11 @@ export function Sidebar(p: Props) {
           active={p.view === 'artifacts'}
           onClick={() => p.onNavigate('artifacts')}
         />
+        <NavItem icon={<I.ImageAdd size={17} />} label="Изображения" active={p.view === 'images' && !p.imagesId} onClick={() => p.onNavigate('images')} />
         <NavItem icon={<I.ModelFile size={17} />} label="Модели" active={p.view === 'models'} onClick={() => p.onNavigate('models')} />
       </nav>
 
-      <div className="chat-list">
+      <div className="chat-list" ref={list}>
         {pinned.length > 0 && (
           <div className="chat-section">
             <div className="chat-section-label">Закреплённые</div>
@@ -464,18 +585,35 @@ export function Sidebar(p: Props) {
             </div>
           </div>
         </div>
-        {loose.length > 0 && (
-          <div className="chat-section">
-            <div className="chat-section-label">Чаты</div>
-            {/* Без подписей дат, как в ChatGPT: самые новые сверху */}
-            {loose.map(chatItem)}
-          </div>
+        {/* Без подписей дат, как в ChatGPT: самые новые сверху */}
+        {talks.length > 0 && (
+          <ChatSection title="Чаты" storeKey="synapane.chatsSectionCollapsed">
+            {talks.map(chatItem)}
+          </ChatSection>
+        )}
+        {drawings.length > 0 && (
+          <ChatSection title="Изображения" storeKey="synapane.imagesSectionCollapsed">
+            {drawings.map(chatItem)}
+          </ChatSection>
         )}
         {p.chats.length === 0 && p.projects.length === 0 && <div className="chat-empty">Здесь появятся ваши чаты</div>}
       </div>
 
+      {selected.length > 0 && !p.collapsed && (
+        <div className="chat-picked" role="status">
+          <span>Выбрано: {selected.length}</span>
+          <button className="icon-btn small chat-picked-delete" aria-label="Удалить выбранные чаты" onClick={() => p.onDeleteMany(selected)}>
+            <I.Delete size={16} />
+          </button>
+          <button className="icon-btn small" aria-label="Снять выбор" onClick={() => setPicked([])}>
+            <I.Close size={16} />
+          </button>
+        </div>
+      )}
+
       <div className="sidebar-bottom">
         <NavItem icon={<I.Settings size={17} />} label="Настройки" onClick={p.onSettings} />
+        <UpdateButton onFound={p.onUpdateFound} onNotice={p.onNotice} />
       </div>
 
       {!p.collapsed && (

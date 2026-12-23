@@ -1,7 +1,7 @@
 /*
  * ТЕМА SYNAPANE — все цвета, шрифты, отступы и скругления здесь.
  * Хочешь поменять вид — меняй значения в этом файле.
- * Светлая тема — блок [data-theme='light'] ниже: в нём только цвета, размеры общие.
+ * Светлая тема и Dark (почти чёрная) — блоки [data-theme='light'] и [data-theme='black'] ниже: в них только цвета, размеры общие.
  */
 
 :root,
@@ -23,6 +23,7 @@
   --text-title: 22px;          /* заголовок окна: «Настройки», «Удалить чат?», шаги мастера */
   --text-page: 30px;           /* заголовок страницы и экрана: «Артефакты», загрузка, установка */
   --text-greeting: 38px;
+  --text-brand: 19px;           /* слово Synapane в боковой панели */
   --line-chat: 1.65;
 
   /* ---------- Фоны ---------- */
@@ -36,6 +37,7 @@
   --bg-code: #1a1918;           /* фон блоков кода */
   --bg-code-header: #232220;
   --bg-overlay: rgba(10, 10, 9, 0.6);
+  --bg-viewer: rgba(12, 12, 12, 0.95);   /* просмотр картинки: тёмный во всех темах */
 
   /* ---------- Текст ---------- */
   --text-primary: #f0eee6;
@@ -67,12 +69,15 @@
    *   поле ввода 15 − (рамка 1 + отступ 4) = кнопки внутри 10
    *   строка чата 10 − отступ 3 = кнопка «…» 7
    */
+  --radius-dot: 2px;            /* цветные квадратики и тонкие полоски */
+  --radius-xs: 4px;             /* самое мелкое: выделение в поиске, деления шкал */
   --radius-sm: 6px;             /* мелочи: код в тексте, подсказки клавиш */
   --radius-md: 10px;            /* кнопки, пункты меню, строки списка, поля */
   --radius-lg: 14px;            /* меню, карточки, блоки кода */
   --radius-xl: 20px;            /* поле ввода, окна */
   --radius-full: 999px;
   --border-w: 1px;
+  --menu-row: 32px;             /* высота строки в любом меню */
   --menu-pad: calc(var(--radius-lg) - var(--radius-md) - var(--border-w));      /* = 3px */
   --composer-pad: 4px;          /* отступ внутри поля ввода: высота поля = 34 + 2×4 + рамки = 44px */
   --radius-composer: calc(var(--radius-md) + var(--border-w) + var(--composer-pad));  /* = 15px */
@@ -91,12 +96,12 @@
   /* Цвета частей в окне «Контекст» */
   --ctx-rules: #8b80d9;
   --ctx-profile: #4fb39b;
-  --ctx-project: #d9a557;
+  --ctx-memory: #d9a557;
   --ctx-summary: #c27fb0;
   --ctx-messages: #d97757;
   --ctx-attachments: #5f9ddf;
   /* Окно «Видеокарта»: модель, другие программы, график нагрузки */
-  --gpu-model: #8b80d9;
+  --gpu-model: var(--voice);    /* синий, как полоска контекста */
   --gpu-other: #8a8780;
   --toolbar-h: 40px;           /* строка под полем ввода (проект, модель, контекст) */
   --header-h: 52px;            /* высота шапки чата и шапки панели артефакта — линия идёт одна через всё окно */
@@ -105,6 +110,7 @@
   /* ---------- Тени ---------- */
   --shadow-composer: 0 4px 20px rgba(0, 0, 0, 0.22);
   --shadow-menu: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --shadow-small: 0 1px 3px rgba(0, 0, 0, 0.3);   /* ручка переключателя и ползунка, лист документа */
 
   /* ---------- Анимации ----------
    * Правила (одни на всё приложение):
@@ -130,6 +136,39 @@
   --hl-type: #e6cf8a;
   --hl-variable: #e8b4a0;
   --hl-punct: #b5b2a8;
+
+  color-scheme: dark;
+}
+
+/* ---------- Dark: нейтральная, почти чёрная, без тёплого оттенка. Чего здесь нет — берётся из тёмной ---------- */
+[data-theme='black'] {
+  --bg-app: #0f0f0f;
+  --bg-sidebar: #090909;
+  --bg-composer: #1a1a1a;
+  --bg-user-msg: #1f1f1f;       /* на чёрном пузырь светлее фона, а не темнее */
+  --bg-elevated: #1b1b1b;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(255, 255, 255, 0.1);
+  --bg-code: #161616;
+  --bg-code-header: #1d1d1d;
+  --bg-overlay: rgba(0, 0, 0, 0.66);
+
+  --text-primary: #ededed;
+  --text-secondary: #bdbdbd;
+  --text-muted: #929292;
+  --text-faint: #6a6a6a;
+
+  --border: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border-focus: rgba(255, 255, 255, 0.3);
+
+  --gpu-other: #858585;
+
+  --shadow-composer: 0 4px 20px rgba(0, 0, 0, 0.4);
+  --shadow-menu: 0 8px 28px rgba(0, 0, 0, 0.65);
+
+  --hl-comment: #757575;
+  --hl-punct: #b0b0b0;
 
   color-scheme: dark;
 }
@@ -169,11 +208,10 @@
 
   --ctx-rules: #6f63c9;
   --ctx-profile: #2f9a80;
-  --ctx-project: #c48a2c;
+  --ctx-memory: #c48a2c;
   --ctx-summary: #a85d96;
   --ctx-messages: #c96442;
   --ctx-attachments: #3f80c9;
-  --gpu-model: #6f63c9;
   --gpu-other: #b3afa5;
 
   --shadow-composer: 0 4px 20px rgba(31, 30, 29, 0.07);

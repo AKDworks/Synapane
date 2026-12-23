@@ -276,7 +276,8 @@ export function PromptModal({
   );
 }
 
-export function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
+/** Картинка во весь экран. model — её нарисовала нейросеть: в углу пометка с названием модели, true — без названия. */
+export function Lightbox({ src, model, onClose }: { src: string; model?: string | true; onClose: () => void }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', onKey);
@@ -284,7 +285,20 @@ export function Lightbox({ src, onClose }: { src: string; onClose: () => void })
   }, [onClose]);
   return (
     <div className="lightbox" onClick={onClose}>
-      <img src={src} alt="" />
+      <button className="icon-btn lightbox-close" aria-label="Закрыть" onClick={onClose}>
+        <I.Close size={20} />
+      </button>
+      {model ? (
+        <div className="image-view">
+          <img src={src} alt="" />
+          <span className="image-view-ai">
+            <I.Thinking size={13} />
+            Создано нейросетью{model !== true && ` · ${model}`}
+          </span>
+        </div>
+      ) : (
+        <img src={src} alt="" />
+      )}
     </div>
   );
 }

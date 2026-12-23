@@ -94,7 +94,7 @@ export function GpuMeter({
       onClick={(e: MouseEvent) => !(e.target as HTMLElement).closest('.gpu-pop') && setOpen((o) => !o)}
       onKeyDown={(e: KeyboardEvent) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), setOpen((o) => !o))}
     >
-      <I.Gpu size={17} />
+      <I.Gpu size={18} />
       <div className="gpu-pop">
         <div className="gpu-scale" aria-hidden="true">
           {model > 0 && <div className="gpu-seg model" style={{ height: pct(model) }} />}
@@ -108,6 +108,8 @@ export function GpuMeter({
           <div className="gpu-legend">
             {asleep ? (
               <span>Модель выгружена</span>
+            ) : gpu.onCpu ? (
+              <span>Модель на процессоре</span>
             ) : (
               model > 0 && (
                 <span>
@@ -124,10 +126,12 @@ export function GpuMeter({
           <LoadGraph load={gpu.load} />
           <div className="gpu-foot">
             <div className="gpu-stats">
-              <div>
-                <span className="gpu-num">{tps !== undefined ? tps.toFixed(1).replace('.', ',') : '—'}</span>
-                <span className="gpu-sub">ток/с</span>
-              </div>
+              {!asleep && tps !== undefined && (
+                <div>
+                  <span className="gpu-num">{tps.toFixed(1).replace('.', ',')}</span>
+                  <span className="gpu-sub">ток/с</span>
+                </div>
+              )}
               {gpu.temperature !== undefined && (
                 <div>
                   <span className="gpu-num">{gpu.temperature} °C</span>

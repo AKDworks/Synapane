@@ -1,7 +1,8 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
 import * as I from '../icons';
-import type { ToolRun } from '../api';
+import { api, type ToolRun } from '../api';
 import { describeRun, parseArgs, plural, runPath, toolKind } from '../agent';
+import { DrawingCard, imageBox } from './ImageDrawing';
 
 /**
  * Связь строк действий с App: ответ на «Записать? / Выполнить?» (App ждёт его в цикле агента)
@@ -16,7 +17,9 @@ export const AgentContext = createContext<{
   openFile: (folder: string, path: string, reveal: boolean) => void;
   /** Показать документ в панели справа (как артефакт). */
   openDoc: (run: ToolRun) => void;
-}>({ decide: () => {}, openPreview: () => {}, fileUrl: () => null, openFile: () => {}, openDoc: () => {} });
+  /** Открыть картинку во весь экран (model — какой нейросетью нарисована). */
+  openImage: (src: string, model?: string) => void;
+}>({ decide: () => {}, openPreview: () => {}, fileUrl: () => null, openFile: () => {}, openDoc: () => {}, openImage: () => {} });
 
 /**
  * Плавное раскрытие (высота 0 → своя, как у «Размышлений»). Содержимое рисуется с первого открытия
@@ -37,6 +40,8 @@ function RunIcon({ run }: { run: ToolRun }) {
   if (run.status === 'denied' || run.status === 'stopped') return <I.Denied size={15} />;
   const kind = toolKind(run.name);
   if (kind === 'command' || kind === 'output' || kind === 'stop') return <I.TerminalCmd size={15} />;
+  if (kind === 'image') return <I.ImageAdd size={15} />;
+  if (kind === 'memory') return <I.Brain size={15} />;
   if (kind === 'doc')
     return run.name === 'make_presentation' ? <I.Slides size={15} /> : run.name === 'make_spreadsheet' ? <I.Sheet size={15} /> : <I.Doc size={15} />;
   if (kind === 'delete') return <I.Delete size={15} />;
@@ -87,6 +92,9 @@ function RunBody({ run }: { run: ToolRun }) {
 
 function hasBody(run: ToolRun) {
   if (run.status === 'running' || run.status === 'queued') return false;
+  // Картинка видна и так; раскрывать — только чтобы прочитать ошибку
+  if (toolKind(run.name) === 'image') return run.status === 'error';
+  if (toolKind(run.name) === 'memory') return false;
   const a = parseArgs(run.arguments);
   return !!run.output || typeof a.content === 'string' || typeof a.old_text === 'string' || typeof a.command === 'string';
 }
@@ -108,7 +116,9 @@ function previewOf(run: ToolRun): { url?: string; file?: string; title: string }
 /** Одна строка действия: «Создал index.html · 48 строк». По клику — содержимое. */
 function ToolRow({ run }: { run: ToolRun }) {
   const [open, setOpen] = useState(false);
-  const { decide, openPreview, fileUrl, openFile, openDoc } = useContext(AgentContext);
+  const { decide, openPreview, fileUrl, openFile, openDoc, openImage } = useContext(AgentContext);
+  /** Картинку удалили из галереи — вместо неё короткая надпись. */
+  const [broken, setBroken] = useState(false);
   const { title, meta } = describeRun(run);
   // Ждём «Выполнить?» — команду показываем сразу, её надо видеть, прежде чем разрешать
   const kind = toolKind(run.name);
@@ -119,6 +129,10 @@ function ToolRow({ run }: { run: ToolRun }) {
     const url = preview?.url ?? (preview?.file ? fileUrl(preview.file) : null);
     if (url) openPreview(url, preview!.title);
   };
+  /** Документ, который можно открыть в своей программе. */
+  const doc = run.status === 'done' && run.info?.file && run.info.folder;
+  // Справа есть кнопки — стрелка встаёт после них, у самого края, как в остальных строках
+  const extras = !pending && (!!preview || !!doc);
   const row = (
     <button
       className={'tool-row ' + run.status + (open ? ' open' : '')}
@@ -132,7 +146,7 @@ function ToolRow({ run }: { run: ToolRun }) {
       <span className={'tool-title' + (run.status === 'running' ? ' shimmer' : '')}>{title}</span>
       {/* Адрес сайта показываем в самой плашке «Открыть» — здесь не повторяем */}
       {meta && !preview?.url && <span className="tool-meta">{meta}</span>}
-      {expandable ? <I.Chevron size={15} className="tool-chevron" /> : <span className="tool-chevron-space" />}
+      {extras ? null : expandable ? <I.Chevron size={15} className="tool-chevron" /> : <span className="tool-chevron-space" />}
     </button>
   );
   const body =
@@ -163,7 +177,7 @@ function ToolRow({ run }: { run: ToolRun }) {
             </button>
           )}
           {/* Документ: открыть в Word/PowerPoint/Excel или показать файл в папке */}
-          {run.status === 'done' && run.info?.file && run.info.folder && (
+          {doc && (
             <>
               <button className="open-chip" onClick={() => openDoc(run)}>
                 <I.External size={14} className="open-chip-icon" />
@@ -174,8 +188,41 @@ function ToolRow({ run }: { run: ToolRun }) {
               </button>
             </>
           )}
+          {extras &&
+            (expandable ? (
+              <button className={'tool-more' + (open ? ' open' : '')} aria-label="Подробности" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+                <I.Chevron size={15} className="tool-chevron" />
+              </button>
+            ) : (
+              <span className="tool-chevron-space" />
+            ))}
         </div>
         {body}
+        {/* Картинка рисуется — карточка с «Волной» и процентами */}
+        {kind === 'image' && (run.status === 'running' || run.status === 'queued') && (
+          <DrawingCard stage={run.info?.stage} step={run.info?.step} steps={run.info?.steps} />
+        )}
+        {/* Нарисованная картинка — на том же месте и того же размера, по нажатию во весь экран */}
+        {run.status === 'done' && run.info?.image && (
+          <div className="tool-image" style={imageBox(parseArgs(run.arguments).shape)}>
+            {broken ? (
+              <span className="tool-image-gone">Картинка удалена</span>
+            ) : (
+              <>
+                <button className="images-open" aria-label="Открыть картинку" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
+                  <img src={api.imageUrl(run.info.image)} alt="" onError={() => setBroken(true)} />
+                </button>
+                {/* В углу при наведении: посмотреть целиком и скачать — как на странице «Изображения» */}
+                <button className="tile-eye second" aria-label="Посмотреть картинку" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
+                  <I.Eye size={16} />
+                </button>
+                <a className="tile-eye" aria-label="Скачать картинку" href={api.imageUrl(run.info.image)} download={`synapane-${run.info.image}.png`}>
+                  <I.Download size={15} />
+                </a>
+              </>
+            )}
+          </div>
+        )}
       </div>
     );
   }

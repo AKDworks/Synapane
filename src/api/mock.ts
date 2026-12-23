@@ -5,6 +5,9 @@
 import type {
   CatalogModel,
   DownloadState,
+  GalleryImage,
+  ImageJob,
+  ImageModel,
   VoiceModel,
   ApiMessage,
   ChatCompletionChunk,
@@ -26,6 +29,7 @@ import type {
 import { DEFAULT_SETTINGS, withDefaults } from './types';
 import { REPLIES_GENERAL, REPLY_ARTIFACT, REPLY_EDIT, REPLY_CODE, REPLY_IMAGE, REPLY_TABLE, SEED_CHATS, SEED_PROJECTS, SEED_FILES, type MockReply } from './mock-data';
 import { artifactsFromChats } from '../artifacts';
+import { applyMemory } from '../memory';
 import { listChatSummaries, listProjectSummaries, searchChats } from './logic';
 
 const TOKENS_PER_SECOND = 15;
@@ -62,28 +66,31 @@ const MOCK_MODELS: SetupModel[] = [
   {
     path: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-Heretic-IQ3_M.gguf',
     name: 'Qwen4 35B A3B Heretic',
+    vision: true,
+    thinking: true,
+    tools: true,
     sizeMb: 26_454,
     maxContext: 262_144,
     lora: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-Heretic-V2-DenseOnly.gguf',
   },
-  { path: MOCK_MODELS_DIR + '\\Qwen4-14B-Q4_K_M.gguf', name: 'Qwen4 14B', sizeMb: 8_700, maxContext: 262_144 },
+  { path: MOCK_MODELS_DIR + '\\Qwen4-14B-Q4_K_M.gguf', name: 'Qwen4 14B', thinking: true, tools: true, sizeMb: 8_700, maxContext: 262_144 },
   { path: MOCK_MODELS_DIR + '\\Gemma-3-12B-it-Q4_K_M.gguf', name: 'Gemma 3 12B it', sizeMb: 7_300, maxContext: 131_072 },
   { path: MOCK_MODELS_DIR + '\\Qwen4-4B-Q8_0.gguf', name: 'Qwen4 4B', sizeMb: 4_100, maxContext: 32_768 },
 ];
 /** ?fresh — мастер как на новом компьютере: ни llama-server, ни моделей (проверить скачивание). */
 const fresh = new URLSearchParams(window.location.search).has('fresh');
 const MOCK_CATALOG: CatalogModel[] = [
-  { id: 'qwen3.5-4b', quant: 'Q4_K_M', name: 'Qwen3.5 4B', family: 'qwen', desc: 'Компактная модель для простых задач', sizeMb: 2614, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-4B' },
-  { id: 'qwen3.5-9b', quant: 'Q4_K_M', name: 'Qwen3.5 9B', family: 'qwen', desc: 'Сбалансированная модель на каждый день', sizeMb: 5417, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-9B' },
-  { id: 'qwen3.8-27b', quant: 'Q4_K_M', name: 'Qwen3.8 27B', family: 'qwen', desc: 'Глубокие рассуждения, умеренная скорость', sizeMb: 15797, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.8-27B' },
-  { id: 'qwen4-35b-a3b', quant: 'Q4_K_M', name: 'Qwen4 35B A3B', family: 'qwen', desc: 'Флагман линейки Qwen', sizeMb: 33555, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen4-35B-A3B' },
-  { id: 'qwen4-35b-a3b-heretic', quant: 'IQ3_M', name: 'Qwen4 35B A3B Heretic', family: 'qwen', desc: 'Флагман Qwen без цензуры', sizeMb: 26454, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen4-35B-A3B-Heretic' },
-  { id: 'gemma-4-e4b', quant: 'Q4_K_M', name: 'Gemma 4 E4B', family: 'gemma', desc: 'Компактная и отзывчивая', sizeMb: 4747, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-E4B' },
-  { id: 'gemma-4-12b', quant: 'Q4_K_M', name: 'Gemma 4 12B', family: 'gemma', desc: 'Высокое качество при умеренных требованиях', sizeMb: 6792, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-12b' },
-  { id: 'gemma-4-26b-a4b', quant: 'Q4_K_M', name: 'Gemma 4 26B A4B', family: 'gemma', desc: 'Высокое качество на высокой скорости', sizeMb: 16162, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-26B-A4B' },
-  { id: 'nemotron-3.5-bolt-e4b', quant: 'Q4_K_XL', name: 'Nemotron 3.5 Bolt E4B', family: 'nvidia', desc: 'Компактная модель от NVIDIA', sizeMb: 4826, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Nemotron-3.5-Bolt' },
-  { id: 'lfm2.5-24b-a2b', quant: 'Q4_K_XL', name: 'LFM2.5 24B A2B', family: 'liquid', desc: 'Максимальная скорость, работает только с текстом', sizeMb: 14188, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=LFM2.5-24B-A2B' },
-  { id: 'glm-4.7-flash', quant: 'Q4_K_XL', name: 'GLM-4.7-Flash 30B A3B', family: 'zhipu', desc: 'Сильна в коде и работе с инструментами, только текст', sizeMb: 16709, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=GLM-4.7-Flash' },
+  { id: 'qwen3.5-4b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Qwen3.5 4B', family: 'qwen', desc: 'Компактная модель для простых задач', sizeMb: 2614, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-4B' },
+  { id: 'qwen3.5-9b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Qwen3.5 9B', family: 'qwen', desc: 'Сбалансированная модель на каждый день', sizeMb: 5417, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-9B' },
+  { id: 'qwen3.8-27b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Qwen3.8 27B', family: 'qwen', desc: 'Глубокие рассуждения, умеренная скорость', sizeMb: 15797, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.8-27B' },
+  { id: 'qwen4-35b-a3b', vision: true, thinking: true, tools: true, maxContext: 1048576, quant: 'Q4_K_M', name: 'Qwen4 35B A3B', family: 'qwen', desc: 'Флагман линейки Qwen', sizeMb: 33555, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen4-35B-A3B' },
+  { id: 'qwen4-35b-a3b-heretic', vision: true, thinking: true, tools: true, maxContext: 1048576, quant: 'IQ3_M', name: 'Qwen4 35B A3B Heretic', family: 'qwen', desc: 'Флагман Qwen без цензуры', sizeMb: 26454, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen4-35B-A3B-Heretic' },
+  { id: 'gemma-4-e4b', vision: true, thinking: true, tools: true, maxContext: 131072, quant: 'Q4_K_M', name: 'Gemma 4 E4B', family: 'gemma', desc: 'Компактная и отзывчивая', sizeMb: 4747, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-E4B' },
+  { id: 'gemma-4-12b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Gemma 4 12B', family: 'gemma', desc: 'Высокое качество при умеренных требованиях', sizeMb: 6792, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-12b' },
+  { id: 'gemma-4-26b-a4b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Gemma 4 26B A4B', family: 'gemma', desc: 'Высокое качество на высокой скорости', sizeMb: 16162, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=gemma-4-26B-A4B' },
+  { id: 'nemotron-3.5-bolt-e4b', vision: true, thinking: true, tools: true, maxContext: 131072, quant: 'Q4_K_XL', name: 'Nemotron 3.5 Bolt E4B', family: 'nvidia', desc: 'Компактная модель от NVIDIA', sizeMb: 4826, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Nemotron-3.5-Bolt' },
+  { id: 'lfm2.5-24b-a2b', vision: false, thinking: true, tools: true, maxContext: 131072, quant: 'Q4_K_XL', name: 'LFM2.5 24B A2B', family: 'liquid', desc: 'Максимальная скорость, работает только с текстом', sizeMb: 14188, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=LFM2.5-24B-A2B' },
+  { id: 'glm-4.7-flash', vision: false, thinking: true, tools: true, maxContext: 202752, quant: 'Q4_K_XL', name: 'GLM-4.7-Flash 30B A3B', family: 'zhipu', desc: 'Сильна в коде и работе с инструментами, только текст', sizeMb: 16709, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=GLM-4.7-Flash' },
 ];
 /** Заглушка скачивания: полоска идёт около 8 секунд. */
 /** Модели для голоса (как на сервере); скачанных в заглушке сначала нет. */
@@ -94,10 +101,30 @@ const MOCK_VOICE: VoiceModel[] = [
   { id: 'moonshine-base-en', name: 'Moonshine Base', author: 'Moonshine AI', family: 'moonshine', link: 'https://huggingface.co/moonshine-ai/moonshine-base', desc: 'Быстрая и точная для английского', langs: 'Английский', sizeMb: 106 },
 ];
 
+const MOCK_IMAGE: ImageModel[] = [
+  { id: 'z-image-turbo', name: 'Z-Image Turbo', author: 'Tongyi-MAI', family: 'tongyi', link: 'https://huggingface.co/Tongyi-MAI/Z-Image-Turbo', desc: 'Основная модель: быстрая, фотореалистичная', fits: true, sizeMb: 6387 },
+  { id: 'flux2-klein-4b', name: 'FLUX.2 klein 4B', author: 'Black Forest Labs', family: 'bfl', link: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', desc: 'Самая лёгкая и быстрая, для слабых видеокарт', fits: true, edit: true, sizeMb: 5187 },
+  { id: 'qwen-image-2.1-turbo', name: 'Qwen-Image 2.1 Turbo', author: 'Qwen', family: 'qwen', link: 'https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo', desc: 'Самая умелая, но тяжелее остальных', fits: false, edit: true, lettering: true, sizeMb: 13077 },
+];
+/** Галерея заглушки: картинки — цветные градиенты (SVG), рисуются за пару секунд. */
+const mockGallery: (GalleryImage & { url: string })[] = [];
+let mockUpdateAt = 0;
+const mockImageJobs = new Map<string, ImageJob & { cancel?: boolean }>();
+const SHAPES = { square: [1024, 1024], portrait: [832, 1216], landscape: [1216, 832] } as const;
+function mockPicture(prompt: string, w: number, h: number) {
+  let hash = 0;
+  for (const ch of prompt) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  const a = hash % 360;
+  const b = (a + 60 + (hash % 90)) % 360;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${a},70%,55%)"/><stop offset="1" stop-color="hsl(${b},60%,30%)"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/><circle cx="${w * 0.62}" cy="${h * 0.38}" r="${Math.min(w, h) * 0.18}" fill="hsla(${(a + 180) % 360},80%,80%,.55)"/></svg>`;
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
 const mockJobs = new Map<string, DownloadState>();
 function mockDownload(id: string) {
   const voice = MOCK_VOICE.find((v) => v.id === id);
-  const totalMb = id === 'server' ? 624 : (voice?.sizeMb ?? MOCK_CATALOG.find((c) => c.id === id)?.sizeMb ?? 1000);
+  const image = MOCK_IMAGE.find((v) => v.id === id);
+  const totalMb = id === 'server' ? 624 : (voice?.sizeMb ?? image?.sizeMb ?? MOCK_CATALOG.find((c) => c.id === id)?.sizeMb ?? 1000);
   const job: DownloadState = { id, state: 'running', doneMb: mockJobs.get(id)?.doneMb ?? 0, totalMb };
   mockJobs.set(id, job);
   const t = window.setInterval(() => {
@@ -108,6 +135,7 @@ function mockDownload(id: string) {
       job.state = 'done';
       job.path = id === 'server' ? 'C:\\Synapane\\data\\llama.cpp\\llama-server.exe' : `C:\\Synapane\\data\\models\\${id}\\${id}.gguf`;
       if (voice) voice.path = `C:\\Synapane\\data\\voice\\${id}`;
+      if (image) image.path = `C:\\Synapane\\data\\images\\models\\diffusion_models\\${id}.gguf`;
       else if (id !== 'server') {
         const c = MOCK_CATALOG.find((x) => x.id === id)!;
         c.path = job.path;
@@ -133,6 +161,7 @@ const wakeMock = () => {
   loadingMs = 2500;
 };
 
+let facts: string[] = [];
 const chats = new Map<string, StoredChat>(SEED_CHATS.map((c) => [c.id, structuredClone(c)]));
 const projects = new Map<string, Project>(SEED_PROJECTS.map((p) => [p.id, structuredClone(p)]));
 let settings: Settings = structuredClone(DEFAULT_SETTINGS);
@@ -250,6 +279,15 @@ const DEMO_JS = `document.getElementById('order').addEventListener('click', () =
 });
 `;
 
+function memoryReply(req: ChatCompletionRequest): AgentReply | null {
+  if (!req.tools?.some((t) => t.function.name === 'remember')) return null;
+  const at = req.messages.map((m) => m.role).lastIndexOf('user');
+  const fact = /запомни(?:те)?[,:]?\s*(?:что\s+)?(.+)/i.exec(textOf(req.messages[at]))?.[1];
+  if (!fact) return null;
+  if (req.messages.slice(at + 1).some((m) => m.role === 'tool')) return { reasoning: '', content: 'Хорошо, запомнил.' };
+  return { reasoning: 'Просят запомнить.', content: '', toolCalls: [{ name: 'remember', args: { fact } }] };
+}
+
 /** Что «модель» делает на этом шаге — по истории после последнего сообщения пользователя. */
 function agentReply(messages: ApiMessage[]): AgentReply {
   const lastUser = messages.map((m) => m.role).lastIndexOf('user');
@@ -259,6 +297,16 @@ function agentReply(messages: ApiMessage[]): AgentReply {
   const results = after.filter((m) => m.role === 'tool').map((m) => textOf(m));
   if (results.some((r) => r.includes('не разрешил')))
     return { reasoning: 'Пользователь отклонил запись — не настаиваю.', content: 'Хорошо, этот файл не трогаю. Что в нём поменять, чтобы стало как нужно?' };
+  // Картинки: модель пишет описание по-английски и рисует
+  if (/нарису|картинк|изображени/.test(userText)) {
+    if (round === 0)
+      return {
+        reasoning: 'Нарисую: опишу картинку по-английски подробно.',
+        content: '',
+        toolCalls: [{ name: 'draw_image', args: { prompt: 'A fluffy ginger cat floating in outer space among stars and nebulae, cinematic lighting, highly detailed', shape: 'square' } }],
+      };
+    return { reasoning: 'Картинка готова.', content: 'Нарисовал рыжего кота в открытом космосе. Если хотите, поменяю фон или стиль.' };
+  }
   // Документы: презентация, Word/PDF, Excel
   if (/презентац|слайд|реферат|доклад|word|документ|pdf|excel|таблиц/.test(userText)) {
     if (round === 0) {
@@ -582,8 +630,63 @@ export const mockApi: SynapaneApi = {
     const sec = samples.length / 16000;
     return sec < 0.3 ? '' : `Пример распознанной речи, запись ${sec.toFixed(1)} с.`;
   },
+  async getImageModels() {
+    return MOCK_IMAGE.map((v) => ({ ...v }));
+  },
+  async hush() {},
+  async drawImage(prompt, shape, label, edit) {
+    const model = MOCK_IMAGE.find((m) => m.id === settings.images.model && m.path);
+    if (!model) throw new Error('Модель для картинок не выбрана. Скачайте её на странице «Модели».');
+    if (!prompt.trim()) throw new Error('Пустое описание картинки.');
+    const id = Date.now().toString(36);
+    const job: ImageJob & { cancel?: boolean } = { id, state: 'running', stage: 'unloading' };
+    mockImageJobs.set(id, job);
+    const started = Date.now();
+    const [w, h] = edit ? [edit.width, edit.height] : (SHAPES[shape] ?? SHAPES.square);
+    void (async () => {
+      asleep = true;
+      await delay(500);
+      job.stage = 'loading';
+      await delay(900);
+      for (let i = 1; i <= 8 && !job.cancel; i++) {
+        Object.assign(job, { stage: 'drawing', step: i, steps: 8 });
+        await delay(350);
+      }
+      if (job.cancel) return void (job.state = 'cancelled');
+      job.stage = 'saving';
+      await delay(300);
+      const img = { id, prompt: prompt.trim(), label: label?.trim() || undefined, model: model.name, width: w, height: h, createdAt: Date.now(), durationMs: Date.now() - started, url: mockPicture(prompt, w, h) };
+      mockGallery.push(img);
+      Object.assign(job, { state: 'done', image: { ...img, url: undefined } });
+    })();
+    return id;
+  },
+  async getImageJob(id) {
+    const j = mockImageJobs.get(id);
+    if (!j) throw new Error('Нет такого задания');
+    return { ...j };
+  },
+  async cancelImageJob(id) {
+    const j = mockImageJobs.get(id);
+    if (j) j.cancel = true;
+  },
+  async listImages() {
+    return mockGallery.map(({ url: _u, ...g }) => g).sort((a, b) => b.createdAt - a.createdAt);
+  },
+  async deleteImage(id) {
+    const i = mockGallery.findIndex((g) => g.id === id);
+    if (i >= 0) mockGallery.splice(i, 1);
+  },
+  imageUrl(id) {
+    return mockGallery.find((g) => g.id === id)?.url ?? '';
+  },
   async getDownloads() {
     return [...mockJobs.values()].map((j) => ({ ...j }));
+  },
+  async discardDownload(id) {
+    const j = mockJobs.get(id);
+    if (j) j.state = 'stopped';
+    mockJobs.delete(id);
   },
   async cancelDownload(id) {
     const j = mockJobs.get(id);
@@ -604,7 +707,7 @@ export const mockApi: SynapaneApi = {
       ui: { ...settings.ui, openIn: c.openIn },
       profile: { ...settings.profile, name: c.name.trim() },
       model: { ...settings.model, contextScale: c.contextScale, setupDone: true },
-      ...(c.voice !== undefined ? { voice: { model: c.voice } } : {}),
+      ...(c.voice !== undefined ? { voice: { ...settings.voice, model: c.voice } } : {}),
     };
     sessionStorage.setItem('mock-setup-done', '1');
     startedAt = Date.now();
@@ -659,7 +762,9 @@ export const mockApi: SynapaneApi = {
         Math.round(JSON.stringify(req.messages).length / 3.5),
       );
     }
-    const reply: AgentReply = req.tools?.length ? agentReply(req.messages) : pickReply(req.messages.filter((m) => m.role !== 'system'));
+    // «Запомни, что…»: модель вызывает remember; один только этот инструмент агентом чат не делает
+    const memoryCall = memoryReply(req);
+    const reply: AgentReply = memoryCall ?? (req.tools?.some((t) => t.function.name !== 'remember') ? agentReply(req.messages) : pickReply(req.messages.filter((m) => m.role !== 'system')));
     const noThinking = req.chat_template_kwargs?.enable_thinking === false;
     // Размер запроса считаем так же, как модель: примерно 3,5 символа на токен
     const promptTokens = Math.round(JSON.stringify(req.messages).length / 3.5);
@@ -739,6 +844,17 @@ export const mockApi: SynapaneApi = {
     // В заглушке открыть нечего — только говорим, что сделал бы настоящий Synapane
     console.info(reveal ? 'Показать в папке:' : 'Открыть:', path);
   },
+  async getMemory() {
+    return [...facts];
+  },
+  async remember(args) {
+    const r = applyMemory(facts, args);
+    facts = r.facts;
+    return { ok: r.ok, output: r.output };
+  },
+  async clearMemory() {
+    facts = [];
+  },
   async docsFolder() {
     const dir = 'C:\\Users\\user\\Documents\\Synapane\\Файлы';
     if (!mockFolders.includes(dir)) mockFolders = [dir, ...mockFolders];
@@ -772,6 +888,18 @@ export const mockApi: SynapaneApi = {
       loadingMs = 2000;
     }
     settings = structuredClone(s);
+  },
+
+  async checkUpdate() {
+    await delay(700);
+    return { current: '0.2.2', latest: '0.3.0', newer: true, page: 'https://github.com/AKDworks/Synapane/releases', git: false };
+  },
+  async startUpdate() {
+    mockUpdateAt = Date.now();
+  },
+  async getUpdate() {
+    const step = (['download', 'install', 'build'] as const)[Math.floor((Date.now() - mockUpdateAt) / 1500)];
+    return step ? { current: '0.2.2', state: 'working', step } : { current: '0.2.2', state: 'error', error: 'Это заглушка, обновлять нечего.' };
   },
 
   keepAlive(onChange) {

@@ -17,10 +17,12 @@ import salute from '../assets/model-logos/salute.png';
 import k2 from '../assets/model-logos/k2.png';
 import vosk from '../assets/model-logos/vosk.jpg';
 import moonshine from '../assets/model-logos/moonshine.png';
+import tongyi from '../assets/model-logos/tongyi.webp';
+import bfl from '../assets/model-logos/bfl.webp';
 
-const LOGOS: Record<string, string> = { qwen, gemma, nvidia, liquid, deepseek, mistral, meta, microsoft, zhipu, huggingface, salute, k2, vosk, moonshine };
+const LOGOS: Record<string, string> = { qwen, gemma, nvidia, liquid, deepseek, mistral, meta, microsoft, zhipu, huggingface, salute, k2, vosk, moonshine, tongyi, bfl };
 /** Квадратные картинки (аватары) — скругляем, как значок приложения. */
-const ROUND = new Set(['salute', 'k2', 'vosk', 'moonshine']);
+const ROUND = new Set(['salute', 'k2', 'vosk', 'moonshine', 'tongyi', 'bfl']);
 
 /** Семейство по названию файла модели: «Qwen4 14B» → qwen, «gemma 3 12b it» → gemma. */
 export function familyOf(name: string): string | undefined {

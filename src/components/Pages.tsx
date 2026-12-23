@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { quantOf } from '../api/logic';
 import * as I from '../icons';
-import { api, type ArtifactSummary, type ChatSummary, type SearchResult, type SetupInfo, type VoiceModel } from '../api';
-import { DownloadRow, FitLabel, VoiceDesc, gb, useDownloads } from './SetupWizard';
+import { api, type ArtifactSummary, type ChatSummary, type ImageModel, type SearchResult, type SetupInfo, type VoiceModel } from '../api';
+import { DownloadRow, CapTags, FitLabel, ImageDesc, VoiceDesc, gb, useDownloads } from './SetupWizard';
 import { ModelLogo, familyOf } from './ModelLogo';
 import { LANG_LABEL } from '../artifacts';
 import { ArtifactFrame } from './Artifact';
@@ -185,18 +185,24 @@ export async function refreshModels() {
   return modelsCache;
 }
 
+export type ModelsTab = 'chat' | 'images' | 'voice';
+
 export function ModelsPage({
   tab,
   onTab,
   onSwitched,
   voiceModel,
   onVoiceModel,
+  imageModel,
+  onImageModel,
 }: {
-  tab: 'chat' | 'voice';
-  onTab: (t: 'chat' | 'voice') => void;
+  tab: ModelsTab;
+  onTab: (t: ModelsTab) => void;
   onSwitched: () => void;
   voiceModel: string | null;
   onVoiceModel: (id: string) => void;
+  imageModel: string | null;
+  onImageModel: (id: string) => void;
 }) {
   // Подложка переключателя плавно едет к выбранной вкладке, как в настройках
   const tabsRef = useSlidingThumb<HTMLDivElement>(tab);
@@ -208,18 +214,135 @@ export function ModelsPage({
         </div>
         <div className="segmented models-tabs" role="tablist" ref={tabsRef}>
           <button role="tab" aria-selected={tab === 'chat'} className={tab === 'chat' ? 'on' : ''} onClick={() => onTab('chat')}>
-            Для чата
+            Языковые модели
+          </button>
+          <button role="tab" aria-selected={tab === 'images'} className={tab === 'images' ? 'on' : ''} onClick={() => onTab('images')}>
+            Генерация изображений
           </button>
           <button role="tab" aria-selected={tab === 'voice'} className={tab === 'voice' ? 'on' : ''} onClick={() => onTab('voice')}>
-            Для голоса
+            Распознавание речи
           </button>
         </div>
         {/* key — при смене вкладки содержимое плавно появляется заново */}
         <div className="models-tab" key={tab}>
-          {tab === 'chat' ? <ChatModels onSwitched={onSwitched} /> : <VoiceModels current={voiceModel} onPick={onVoiceModel} />}
+          {tab === 'chat' ? (
+            <ChatModels onSwitched={onSwitched} />
+          ) : tab === 'images' ? (
+            <ImageModels current={imageModel} onPick={onImageModel} />
+          ) : (
+            <VoiceModels current={voiceModel} onPick={onVoiceModel} />
+          )}
         </div>
       </div>
     </div>
+  );
+}
+
+/** Модели для картинок: скачать (вместе с первой — и движок), выбрать, показать в Проводнике. */
+function ImageModels({ current, onPick }: { current: string | null; onPick: (id: string) => void }) {
+  const [list, setList] = useState<ImageModel[] | null>(null);
+  const [error, setError] = useState('');
+  const load = () => api.getImageModels().then(setList, (e) => setError((e as Error).message));
+  useEffect(() => {
+    load();
+  }, []);
+  const { jobs, start, stop, discard, error: dlError } = useDownloads(undefined, (d) => {
+    load();
+    // Первая скачанная модель сразу становится рабочей
+    if (!current && list?.some((v) => v.id === d.id)) onPick(d.id);
+  });
+  const have = (list ?? []).filter((v) => v.path);
+  const more = (list ?? []).filter((v) => !v.path);
+  const row = (v: ImageModel) => (
+    <DownloadRow
+      key={v.id}
+      title={v.name}
+      icon={<ModelLogo family={v.family} />}
+      link={v.link}
+      desc={<ImageDesc v={v} />}
+      job={jobs[v.id]}
+      onStart={() => start(v.id)}
+      onStop={() => stop(v.id)}
+      onCancel={() => discard(v.id)}
+    />
+  );
+  /** У скачанной модели докачивается файл для правки — вместо карточки полоска загрузки. */
+  const adding = (v: ImageModel) => !!v.editMissingMb && !!jobs[v.id] && jobs[v.id].state !== 'done';
+  return (
+    <>
+      <p className="page-lead">
+        Модели создают изображения по описанию в чате или на странице «Изображения». Если видеопамяти не хватает,
+        языковая модель на время рисования выгружается.
+      </p>
+      {!list ? (
+        error ? (
+          <p className="setup-error">{error}</p>
+        ) : (
+          <div className="models-list models-skeleton tall" aria-busy="true">
+            {[0, 1].map((i) => (
+              <div key={i} className="models-skel-row" />
+            ))}
+          </div>
+        )
+      ) : (
+        <div className="models-content">
+          {have.length > 0 && (
+            <>
+              <div className="menu-label models-label">Скачанные</div>
+              <div className="models-list">
+                {have.map((v) => adding(v) ? row(v) : (
+                  <div key={v.id} className={'setup-dl' + (v.id === current ? ' current' : '')}>
+                    <span className="setup-choice-icon">
+                      <ModelLogo family={v.family} />
+                    </span>
+                    <span className="setup-choice-text">
+                      <span className="setup-choice-title">{v.name}</span>
+                      <span className="setup-choice-desc">
+                        <ImageDesc v={v} />
+                      </span>
+                    </span>
+                    {!!v.editMissingMb && (
+                      <button className="btn small" onClick={() => start(v.id)}>
+                        Докачать правку, {gb(v.editMissingMb)} ГБ
+                      </button>
+                    )}
+                    <button className="icon-btn small setup-hf" aria-label="Страница модели на Hugging Face" onClick={() => window.open(v.link, '_blank', 'noopener')}>
+                      <ModelLogo family="huggingface" size={18} />
+                    </button>
+                    <button
+                      className="icon-btn small"
+                      aria-label="Показать в Проводнике"
+                      onClick={() => api.revealModel(v.path!).catch((e) => setError((e as Error).message))}
+                    >
+                      <I.Folder size={16} />
+                    </button>
+                    {v.id === current ? (
+                      <span className="models-current">
+                        <I.Check size={14} />
+                        Включена
+                      </span>
+                    ) : (
+                      <button className="btn small" onClick={() => onPick(v.id)}>
+                        Включить
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+          {more.length > 0 && (
+            <>
+              <div className="menu-label models-label">Можно скачать</div>
+              <div className="models-list">
+                {more.map((v) => row(v))}
+              </div>
+            </>
+          )}
+          {(error || dlError) && <p className="setup-error">{error || dlError}</p>}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -231,7 +354,7 @@ function VoiceModels({ current, onPick }: { current: string | null; onPick: (id:
   useEffect(() => {
     load();
   }, []);
-  const { jobs, start, stop, error: dlError } = useDownloads(undefined, (d) => {
+  const { jobs, start, stop, discard, error: dlError } = useDownloads(undefined, (d) => {
     load();
     // Первая скачанная модель сразу становится рабочей — микрофон готов
     if (!current) onPick(d.id);
@@ -241,8 +364,8 @@ function VoiceModels({ current, onPick }: { current: string | null; onPick: (id:
   return (
     <>
       <p className="page-lead">
-        Модели распознавания речи для голосового ввода. Работают на процессоре и не занимают видеопамять, поэтому не мешают
-        модели чата.
+        Модели переводят ваш голос в текст. Работают на процессоре и не занимают видеопамять, поэтому не мешают языковой
+        модели.
       </p>
       {!list ? (
         error ? (
@@ -310,6 +433,7 @@ function VoiceModels({ current, onPick }: { current: string | null; onPick: (id:
                     job={jobs[v.id]}
                     onStart={() => start(v.id)}
                     onStop={() => stop(v.id)}
+                    onCancel={() => discard(v.id)}
                   />
                 ))}
               </div>
@@ -340,7 +464,7 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
     load();
   }, []);
   // Скачалась — перечитываем список: она появится среди моделей на компьютере
-  const { jobs, start, stop, error: dlError } = useDownloads(info?.downloads, () => load());
+  const { jobs, start, stop, discard, error: dlError } = useDownloads(info?.downloads, () => load());
 
   const switchTo = async (path: string) => {
     setBusy(path);
@@ -381,8 +505,8 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
   return (
     <>
       <p className="page-lead">
-        Здесь собраны модели, с которыми Synapane работает качественно и стабильно. Выберите подходящую по размеру
-        видеокарты. Подойдут и другие модели в формате GGUF: добавьте свой файл или найдите нужную версию на Hugging Face.
+        Языковые модели ведут с вами диалог. Здесь собраны те, с которыми Synapane работает стабильно. Подойдут и другие
+        модели в формате GGUF: добавьте свой файл или найдите нужный на Hugging Face.
       </p>
       {!info ? (
         error ? (
@@ -410,8 +534,11 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
                   <span className="setup-choice-text">
                     <span className="setup-choice-title">{m.name}</span>
                     <span className="setup-choice-desc">
-                      {gb(m.sizeMb)} ГБ{quantOf(m.path) && ` · ${quantOf(m.path)}`}
-                      <FitLabel name={m.name} sizeMb={m.sizeMb} info={info} />
+                      <span className="model-meta">
+                        {gb(m.sizeMb)} ГБ{quantOf(m.path) && ` · ${quantOf(m.path)}`}
+                        <FitLabel name={m.name} sizeMb={m.sizeMb} info={info} />
+                      </span>
+                      <CapTags m={m} />
                     </span>
                   </span>
                   <button
@@ -423,7 +550,7 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
                   </button>
                   {current && m.lora && (
                     <button
-                      className={'models-lora' + (info.lora ? ' on' : '')}
+                      className={'btn small models-lora' + (info.lora ? ' on' : '')}
                       aria-pressed={!!info.lora}
                       aria-label={info.lora ? 'Выключить V2' : 'Включить V2'}
                       disabled={!!busy}
@@ -468,11 +595,13 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
                           {gb(c.sizeMb)} ГБ{c.quant && ` · ${c.quant}`}
                           <FitLabel name={c.name} sizeMb={c.sizeMb} info={info} />
                         </span>
+                        <CapTags m={c} />
                       </>
                     }
                     job={jobs[c.id]}
                     onStart={() => start(c.id)}
                     onStop={() => stop(c.id)}
+                    onCancel={() => discard(c.id)}
                   />
                 ))}
               </div>

@@ -4,8 +4,8 @@
  */
 import type { ChatSummary, Project, ProjectSummary, SearchResult, StoredChat } from './types.ts';
 
-export function chatSummary({ id, title, updatedAt, projectId, folder, pinned }: StoredChat): ChatSummary {
-  return { id, title, updatedAt, projectId, ...(folder ? { folder } : {}), ...(pinned ? { pinned } : {}) };
+export function chatSummary({ id, title, updatedAt, projectId, folder, memoryOff, contextScale, pinned, kind }: StoredChat): ChatSummary {
+  return { id, title, updatedAt, projectId, ...(folder ? { folder } : {}), ...(memoryOff ? { memoryOff } : {}), ...(contextScale ? { contextScale } : {}), ...(pinned ? { pinned } : {}), ...(kind ? { kind } : {}) };
 }
 
 export function listChatSummaries(chats: Iterable<StoredChat>): ChatSummary[] {

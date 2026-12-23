@@ -4,6 +4,7 @@ import { api, CONTEXT_SCALES, DEFAULT_SETTINGS, REASONING_LEVELS, type Settings 
 import { Toggle, useSlidingThumb } from './Overlays';
 import { MODE_DESC, MODE_LABEL } from '../permissions';
 import { version } from '../../package.json';
+import { checkForUpdate, installUpdate, useUpdate } from '../update';
 
 export type SettingsTab = 'general' | 'look' | 'model' | 'voice' | 'data' | 'about';
 type Tab = SettingsTab;
@@ -22,6 +23,9 @@ const HOTKEYS: [string, string][] = [
   ['Ctrl+K', 'Поиск по чатам'],
   ['Ctrl+U', 'Прикрепить файлы'],
   ['Ctrl+B', 'Скрыть или показать боковую панель'],
+  ['Ctrl+клик', 'Выбрать несколько чатов'],
+  ['Shift+клик', 'Выбрать чаты подряд'],
+  ['Delete', 'Удалить выбранные чаты'],
   ['Ctrl+V', 'Вставить картинку из буфера'],
   ['Shift+Enter', 'Новая строка в сообщении'],
   ['/', 'Слеш-команды в поле ввода'],
@@ -38,14 +42,11 @@ const textOf = (n: ReactNode): string =>
 function Row({
   label,
   desc,
-  soon,
   stacked,
   children,
 }: {
   label: string;
   desc?: ReactNode;
-  /** Настройка появится позже: показываем, но не даём менять. */
-  soon?: boolean;
   /** Элемент управления под текстом, а не справа (для полей ввода). */
   stacked?: boolean;
   children?: ReactNode;
@@ -53,12 +54,9 @@ function Row({
   const query = useContext(SearchQuery);
   if (query && !`${label} ${textOf(desc)}`.toLowerCase().includes(query)) return null;
   return (
-    <div className={'set-row' + (soon ? ' soon' : '') + (stacked ? ' stacked' : '')}>
+    <div className={'set-row' + (stacked ? ' stacked' : '')}>
       <div className="set-text">
-        <div className="set-label">
-          {label}
-          {soon && <span className="set-soon">Скоро</span>}
-        </div>
+        <div className="set-label">{label}</div>
         {desc && <div className="set-desc">{desc}</div>}
       </div>
       {children && <div className="set-control">{children}</div>}
@@ -108,18 +106,64 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
   );
 }
 
+const UPDATE_STEPS = {
+  download: 'Скачиваю новую версию',
+  install: 'Готовлю библиотеки, это может занять пару минут',
+  build: 'Собираю новую версию',
+  wait: 'Жду, пока модель закончит отвечать',
+};
+
+/** Версия и кнопка «Проверить обновление», она же «Обновить». */
+function UpdateRow() {
+  const u = useUpdate();
+  const found = u.phase === 'checked' && u.info?.newer ? u.info : null;
+  const busy = u.phase === 'checking' || u.phase === 'working' || u.phase === 'restarting';
+  const desc = found ? (
+    <>
+      {found.git ? `Вышла ${found.latest}. Эта копия связана с Git, обновите её командой git pull.` : `Вышла ${found.latest}.`}{' '}
+      <a href={found.page} target="_blank" rel="noreferrer">
+        Что нового
+      </a>
+    </>
+  ) : u.phase === 'checked' ? (
+    'Это последняя версия.'
+  ) : u.phase === 'working' ? (
+    UPDATE_STEPS[u.step ?? 'download']
+  ) : u.phase === 'restarting' ? (
+    'Перезапускаю Synapane'
+  ) : (
+    u.error
+  );
+  return (
+    <Row label={`Версия ${version}`} desc={desc}>
+      {busy ? (
+        <span className="spinner" role="status" aria-label="Подождите" />
+      ) : found && !found.git ? (
+        <button className="btn primary" onClick={() => void installUpdate()}>
+          Обновить
+        </button>
+      ) : (
+        <button className="btn" onClick={() => void checkForUpdate()}>
+          Проверить обновление
+        </button>
+      )}
+    </Row>
+  );
+}
+
 // ---------- Окно ----------
 
 export function SettingsModal({
   initialTab = 'general',
   settings,
   chatCount,
-  contextSize,
   baseContextSize,
   maxContextSize,
   onChange,
   onExport,
   onDeleteAll,
+  hasMemory,
+  onClearMemory,
   onRunSetup,
   onOpenVoiceModels,
   onClose,
@@ -127,7 +171,6 @@ export function SettingsModal({
   initialTab?: SettingsTab;
   settings: Settings;
   chatCount: number;
-  contextSize: number;
   /** Обычный размер памяти из config.json — от него считаются ×2 и ×4. */
   baseContextSize: number;
   /** Предел памяти модели: размеры больше — серые. */
@@ -136,6 +179,9 @@ export function SettingsModal({
   /** Скачать все чаты одним файлом. */
   onExport: () => void;
   onDeleteAll: () => void;
+  /** Модели что-то помнят о пользователе (что именно, не показываем). */
+  hasMemory: boolean;
+  onClearMemory: () => void;
   /** «Пройти настройку заново»: модель, llama-server, память. */
   onRunSetup: () => void;
   /** Страница «Модели», раздел «Для голоса». */
@@ -151,6 +197,7 @@ export function SettingsModal({
     api.getVoiceModels().then((l) => setVoiceName(l.find((v) => v.id === id)?.name ?? null), () => {});
   }, [settings.voice.model]);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const [confirmForget, setConfirmForget] = useState(false);
   const [search, setSearch] = useState('');
   const query = search.trim().toLowerCase();
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -285,9 +332,9 @@ export function SettingsModal({
                   <Segmented
                     value={s.ui.theme}
                     options={[
-                      { value: 'dark', label: 'Тёмная' },
-                      { value: 'light', label: 'Светлая' },
-                      { value: 'system', label: 'Как в системе' },
+                      { value: 'dark', label: 'Synapane' },
+                      { value: 'black', label: 'Dark' },
+                      { value: 'light', label: 'White' },
                     ]}
                     onChange={(v) => set('ui', { theme: v })}
                   />
@@ -395,7 +442,7 @@ export function SettingsModal({
                 </Row>
               </Section>
               <Section title="Рабочая папка">
-                <Row label="Разрешения" desc={MODE_DESC[s.agent.mode]} stacked>
+                <Row label="Разрешения" desc={MODE_DESC[s.agent.mode]}>
                   <Segmented
                     value={s.agent.mode}
                     options={(['ask', 'auto', 'full'] as const).map((m) => ({ value: m, label: MODE_LABEL[m] }))}
@@ -410,15 +457,14 @@ export function SettingsModal({
                   </button>
                 </Row>
                 <Row
-                  label="Память модели (контекст)"
-                  desc={`Сейчас ${contextSize.toLocaleString('ru-RU')} токенов. Чем больше память, тем длиннее разговор без сжатия и тем больше нужно видеопамяти. Размеры сверх предела модели недоступны. После смены модель перезапустится, а если не поместится в видеокарту, Synapane вернёт обычный размер.`}
-                  stacked
+                  label="Память модели, тыс. токенов"
+                  desc="Чем больше контекст, тем длиннее разговор и тем больше нужно видеопамяти. После смены модель перезапустится, а если не поместится, вернётся обычный размер."
                 >
                   <Segmented
                     value={s.model.contextScale}
                     options={CONTEXT_SCALES.map((n) => ({
                       value: n,
-                      label: `${Math.round((baseContextSize * n) / 1024)} тыс.`,
+                      label: String(Math.round((baseContextSize * n) / 1024)),
                       disabled: !!maxContextSize && n > 1 && baseContextSize * n > maxContextSize,
                     }))}
                     onChange={(v) => set('model', { contextScale: v })}
@@ -452,17 +498,37 @@ export function SettingsModal({
                   {s.voice.model ? 'Сменить модель' : 'Выбрать модель'}
                 </button>
               </Row>
+              <Row label="Приглушать звук во время диктовки" desc="Пока вы говорите, музыка, видео и остальные звуки компьютера играют тише.">
+                <Toggle checked={s.voice.hush} onChange={(v) => set('voice', { hush: v })} />
+              </Row>
             </Section>
           )}
 
           {shown('data') && (
             <>
-              <Section title="Хранение">
-                <Row
-                  label="Где лежат чаты"
-                  desc="Только на этом компьютере, в папке data рядом с программой. В интернет ничего не уходит."
-                  soon
-                />
+              <Section title="Память">
+                <Row label="Память о вас" desc="Модели сами запоминают важное из разговоров. Память общая для всех чатов.">
+                  {confirmForget ? (
+                    <div className="set-confirm">
+                      <button className="btn" onClick={() => setConfirmForget(false)}>
+                        Отмена
+                      </button>
+                      <button
+                        className="btn danger"
+                        onClick={() => {
+                          onClearMemory();
+                          setConfirmForget(false);
+                        }}
+                      >
+                        Очистить
+                      </button>
+                    </div>
+                  ) : (
+                    <button className="btn danger-outline" onClick={() => setConfirmForget(true)} disabled={!hasMemory}>
+                      <I.Delete size={14} /> Очистить
+                    </button>
+                  )}
+                </Row>
               </Section>
               <Section title="Чаты">
                 <Row label="Скачать все чаты" desc={`Один файл со всей перепиской (${chatCount} шт.).`}>
@@ -499,16 +565,10 @@ export function SettingsModal({
           {shown('about') && (
             <>
               <Section title="Synapane">
-                <div className="set-facts">
-                  <div>
-                    <span>Версия</span>
-                    <span>{version}</span>
-                  </div>
-                  <div>
-                    <span>Движок</span>
-                    <span>llama.cpp</span>
-                  </div>
-                </div>
+                <UpdateRow />
+                <Row label="Движок">
+                  <span className="set-value">llama.cpp</span>
+                </Row>
               </Section>
               <Section title="Горячие клавиши">
                 <div className="set-facts">

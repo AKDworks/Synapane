@@ -13,6 +13,8 @@ export interface LiveInfo {
   /** Модель ещё в фазе размышлений. */
   thinking: boolean;
   liveTps?: number;
+  /** Модель чата грузится в видеокарту (например, после рисования) — сколько процентов. */
+  wake?: number;
 }
 
 interface Props {
@@ -196,7 +198,9 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
   if (tailCalls.length) groups[groups.length - 1].calls = [...groups[groups.length - 1].calls, ...tailCalls];
   // Ждём модель (или результат инструмента) — точки; но не когда ждём ответа «Записать?» от пользователя
   const pendingConfirm = steps.some((s) => s.calls.some((c) => c.status === 'pending'));
-  const waiting = streaming && !m.reasoning && !m.content && !m.draftCalls?.length && !pendingConfirm;
+  // Рисуется картинка — у неё своя карточка с процентами, «Готовлю ответ…» под ней лишнее
+  const drawing = steps.some((s) => s.calls.some((c) => c.name === 'draw_image' && (c.status === 'running' || c.status === 'queued')));
+  const waiting = streaming && !m.reasoning && !m.content && !m.draftCalls?.length && !pendingConfirm && !drawing;
 
   return (
     <div className="msg msg-assistant">
@@ -215,7 +219,7 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
       ))}
       {waiting && (
         <div className="waiting">
-          <span className="shimmer">Готовлю ответ…</span>
+          <span className="shimmer">{live?.wake !== undefined ? `Загружаю модель в видеокарту… ${live.wake} %` : 'Готовлю ответ…'}</span>
         </div>
       )}
       {m.reasoning && <Thinking text={m.reasoning} active={live?.thinking ?? false} durationMs={m.reasoningMs} />}

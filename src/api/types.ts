@@ -103,6 +103,8 @@ export interface AttachedFile {
 
 export interface StoredMessage {
   id: string;
+  /** Чат рисования: стиль, выбранный к этому описанию (id из imageStyles). */
+  imageStyle?: string;
   /** Изменения файлов этого ответа агента откачены кнопкой «Откатить». */
   undone?: boolean;
   role: 'user' | 'assistant';
@@ -182,6 +184,14 @@ export interface ToolInfo {
   /** Созданный документ (путь в папке folder) — для «Открыть» и «Показать в папке». */
   file?: string;
   folder?: string;
+  /** Картинка (draw_image): id в галерее, какой моделью нарисована, id задания, пока рисуется. */
+  image?: string;
+  imageModel?: string;
+  job?: string;
+  step?: number;
+  steps?: number;
+  /** Этап рисования: освобождаю видеокарту, запускаю движок, читаю модель, рисую, сохраняю. */
+  stage?: string;
 }
 
 /** Ответ помощника на выполнение инструмента. */
@@ -212,8 +222,14 @@ export interface StoredChat {
   folder?: string;
   /** Сжатый контекст: сообщения до upTo (включительно) модель видит только пересказом. */
   compact?: ChatCompact;
+  /** Память о пользователе в этом чате выключена. */
+  memoryOff?: boolean;
+  /** Память модели (во сколько раз больше обычной), с которой работают в этом чате. */
+  contextScale?: ContextScale;
   /** Закреплён вверху списка чатов. */
   pinned?: boolean;
+  /** Чат рисования со страницы «Изображения»: открывается там же, модель чата не нужна. */
+  kind?: 'images';
   createdAt: number;
   updatedAt: number;
   messages: StoredMessage[];
@@ -226,7 +242,11 @@ export interface ChatSummary {
   projectId?: string;
   /** Рабочая папка чата (по ней старые чаты попадают в проект этой папки). */
   folder?: string;
+  /** Новый чат проекта берёт это и память модели от последнего чата в нём. */
+  memoryOff?: boolean;
+  contextScale?: ContextScale;
   pinned?: boolean;
+  kind?: 'images';
 }
 
 // ---------- Проекты (папка projects/ на диске) ----------
@@ -268,11 +288,18 @@ export interface Settings {
   voice: {
     /** Модель распознавания речи (id из voiceModels); null — голосовой ввод ещё не настроен. */
     model: string | null;
+    /** Приглушать звук компьютера, пока вы говорите. */
+    hush: boolean;
+  };
+  images: {
+    /** Модель для картинок (id из imageModels); null — ещё не скачана. */
+    model: string | null;
   };
   ui: {
     sidebarWidth: number;
     sidebarCollapsed: boolean;
-    theme: 'dark' | 'light' | 'system';
+    /** dark — «Synapane», стандартная тёплая тёмная; black — «Dark», почти чёрная; light — «White». */
+    theme: 'dark' | 'black' | 'light';
     /** Шрифт ответов модели. */
     chatFont: 'serif' | 'sans';
     textSize: 'sm' | 'md' | 'lg';
@@ -313,7 +340,8 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   version: 1,
   profile: { name: '', instructions: '' },
-  voice: { model: null },
+  voice: { model: null, hush: true },
+  images: { model: null },
   ui: {
     sidebarWidth: 288,
     sidebarCollapsed: false,
@@ -324,7 +352,7 @@ export const DEFAULT_SETTINGS: Settings = {
     sendKey: 'enter',
     openIn: 'browser',
   },
-  chat: { reasoning: 'max', temperature: 0.7, maxTokens: 0, autoCompact: true },
+  chat: { reasoning: 'low', temperature: 0.7, maxTokens: 0, autoCompact: true },
   model: { contextScale: 4, setupDone: false },
   agent: { mode: 'auto' },
 };
@@ -345,12 +373,19 @@ export const REASONING_LEVELS: { id: ReasoningLevel; label: string; description:
 
 /** Подставляет недостающие поля из настроек по умолчанию (старый файл → новая версия). */
 export function withDefaults(s: Partial<Settings> | null | undefined): Settings {
+  const old = (s?.chat as { thinking?: boolean } | undefined)?.thinking;
   return {
     ...DEFAULT_SETTINGS,
     ...s,
     profile: { ...DEFAULT_SETTINGS.profile, ...s?.profile },
     voice: { ...DEFAULT_SETTINGS.voice, ...s?.voice },
-    ui: { ...DEFAULT_SETTINGS.ui, ...s?.ui },
+    images: { ...DEFAULT_SETTINGS.images, ...s?.images },
+    ui: {
+      ...DEFAULT_SETTINGS.ui,
+      ...s?.ui,
+      // Раньше была ещё тема «Как в системе» — вместо неё стандартная
+      theme: s?.ui?.theme === 'light' || s?.ui?.theme === 'black' ? s.ui.theme : 'dark',
+    },
     agent: {
       mode: s?.agent?.mode === 'ask' || s?.agent?.mode === 'full' ? s.agent.mode : 'auto',
     },
@@ -359,8 +394,7 @@ export function withDefaults(s: Partial<Settings> | null | undefined): Settings 
       ...DEFAULT_SETTINGS.chat,
       ...s?.chat,
       // Старые настройки: было «размышлять да/нет»
-      reasoning:
-        s?.chat?.reasoning ?? ((s?.chat as { thinking?: boolean } | undefined)?.thinking === false ? 'off' : 'max'),
+      reasoning: s?.chat?.reasoning ?? (old === undefined ? DEFAULT_SETTINGS.chat.reasoning : old ? 'max' : 'off'),
     },
   };
 }
@@ -378,6 +412,24 @@ export interface ArtifactSummary {
   updatedAt: number;
 }
 
+/** Что нового на GitHub. */
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  newer: boolean;
+  /** Страница выпуска с описанием. */
+  page: string;
+  /** Папка связана с Git: такую копию обновляют через git pull. */
+  git: boolean;
+}
+
+/** Ход обновления. wait — всё готово, ждём, пока модель закончит отвечать. */
+export interface UpdateState {
+  state: 'idle' | 'working' | 'restarting' | 'error';
+  step?: 'download' | 'install' | 'build' | 'wait';
+  error?: string;
+}
+
 /** Как открыто окно Synapane. */
 export interface AppInfo {
   /** Synapane установлен в Edge как приложение (своё окно и значок). */
@@ -393,20 +445,30 @@ export interface SearchResult extends ChatSummary {
 
 // ---------- Состояние модели ----------
 
+/** Что модель умеет — метками на её карточке. */
+export interface ModelCaps {
+  /** Видит картинки. */
+  vision?: boolean;
+  /** Умеет размышлять перед ответом. */
+  thinking?: boolean;
+  /** Вызывает инструменты: файлы и команды в проектах, документы, рисование. */
+  tools?: boolean;
+  /** Предел памяти модели в токенах; нет — неизвестен. */
+  maxContext?: number;
+}
+
 /** Файл модели, найденный для первоначальной настройки. */
-export interface SetupModel {
+export interface SetupModel extends ModelCaps {
   path: string;
   /** Имя без .gguf и хвоста квантования. */
   name: string;
   sizeMb: number;
-  /** Предел памяти модели в токенах (из файла); нет — неизвестен. */
-  maxContext?: number;
   /** Дополнение LoRA рядом с моделью (например, V2 для Heretic): его можно включить. */
   lora?: string;
 }
 
 /** Проверенная модель, которую можно скачать прямо в мастере. */
-export interface CatalogModel {
+export interface CatalogModel extends ModelCaps {
   id: string;
   name: string;
   /** Семейство для логотипа: qwen, gemma, nvidia… */
@@ -437,6 +499,68 @@ export interface VoiceModel {
   path?: string;
 }
 
+/** Модель для картинок (движок stable-diffusion.cpp). Скачивается одной карточкой, хотя файлов у неё три. */
+export interface ImageModel {
+  id: string;
+  name: string;
+  author: string;
+  family?: string;
+  link: string;
+  desc: string;
+  /** Все файлы вместе, МБ. */
+  sizeMb: number;
+  /** Хорошо пишет текст на картинках. */
+  lettering?: boolean;
+  /** Умеет менять готовую картинку. */
+  edit?: boolean;
+  /** Для правки не хватает ещё одного файла, МБ (модель скачали до того, как появилась правка). */
+  editMissingMb?: number;
+  /** Помещается ли в видеокарту целиком; нет — видеокарта неизвестна. */
+  fits?: boolean;
+  /** Скачана — файл самой модели. */
+  path?: string;
+}
+
+/** Форма картинки: квадрат, портрет (вертикальная) или пейзаж (горизонтальная). */
+export type ImageShape = 'square' | 'portrait' | 'landscape';
+
+/** Сколько картинок можно дать для одной правки. */
+export const MAX_EDIT_IMAGES = 3;
+/** Правка: исходные картинки (data URL), первая — основная, и размер результата — кратен 32. */
+export interface ImageEdit {
+  images: string[];
+  width: number;
+  height: number;
+}
+
+/** Нарисованная картинка в галерее (data/images/gallery). */
+export interface GalleryImage {
+  id: string;
+  /** Описание, по которому рисовали (вместе с описанием стиля). */
+  prompt: string;
+  /** Что написал человек (без описания стиля) — его и показываем; нет — показываем prompt. */
+  label?: string;
+  /** Название модели, которая рисовала. */
+  model: string;
+  width: number;
+  height: number;
+  createdAt: number;
+  /** Сколько рисовалась, мс. */
+  durationMs?: number;
+}
+
+/** Ход рисования: опрашиваем, пока не done/error/cancelled. */
+export interface ImageJob {
+  id: string;
+  state: 'running' | 'done' | 'error' | 'cancelled';
+  /** Что сейчас: освобождаю видеокарту, запускаю движок, читаю модель, рисую, сохраняю. */
+  stage: 'unloading' | 'starting' | 'loading' | 'drawing' | 'saving';
+  step?: number;
+  steps?: number;
+  image?: GalleryImage;
+  error?: string;
+}
+
 /** Загрузка в мастере: 'server' — llama.cpp, иначе id модели из каталога. */
 export interface DownloadState {
   id: string;
@@ -459,7 +583,7 @@ export interface SetupInfo {
   models: SetupModel[];
   /** Включённое дополнение LoRA; null — без него. */
   lora: string | null;
-  /** Видеокарта; null — не NVIDIA или nvidia-smi нет. */
+  /** Видеокарта; null — отдельной видеокарты нет. */
   gpu: { name: string; totalMb: number } | null;
   /** Оперативная память, МБ: туда уходит часть модели, не влезшая в видеокарту. */
   ramMb: number;
@@ -491,6 +615,8 @@ export interface GpuInfo {
   totalMb: number;
   /** Сколько заняла модель вместе с памятью разговора. Нет — модель выгружена или запущена не через Synapane. */
   modelMb?: number;
+  /** Модель целиком работает на процессоре, хотя видеокарта есть. */
+  onCpu?: boolean;
   temperature?: number;
   /** Нагрузка за последнюю минуту, %, точка раз в 2 с. */
   load: number[];
@@ -512,6 +638,8 @@ export type ModelStatus =
       maxContextSize?: number;
       /** Сообщение для пользователя после перезапуска (например, «не хватило видеопамяти»). */
       notice?: string;
+      /** Модель не умеет вызывать инструменты: память она учитывает, но сама в неё не записывает. */
+      noTools?: boolean;
       /** Модель выгружена кнопкой «Освободить»: загрузится снова при следующем сообщении. */
       asleep?: boolean;
       /** Synapane только запустился и модель ещё не загружали: окно спрашивает, с какой работать. */
@@ -541,6 +669,8 @@ export interface SynapaneApi {
   getDownloads(): Promise<DownloadState[]>;
   /** Остановить; скачанное сохраняется, «Скачать» продолжит с того же места. */
   cancelDownload(id: string): Promise<void>;
+  /** Отменить: остановить и удалить скачанное — «Скачать» начнёт с нуля. */
+  discardDownload(id: string): Promise<void>;
   /** Страница «Модели»: включить другую модель (она перезапустится). */
   switchModel(model: string): Promise<void>;
   /** Включить или выключить дополнение LoRA у текущей модели. */
@@ -551,9 +681,25 @@ export interface SynapaneApi {
   getVoiceModels(): Promise<VoiceModel[]>;
   /** Распознать речь: звук 16 кГц, моно. */
   transcribe(samples: Float32Array): Promise<string>;
+  /** Модели для картинок (скачиваются тем же startDownload, движок докачивается вместе с первой). */
+  getImageModels(): Promise<ImageModel[]>;
+  /**
+   * Нарисовать картинку выбранной моделью. Модель чата на это время выгружается и загрузится сама
+   * при следующем ответе. Возвращает id задания — ход смотреть через getImageJob.
+   */
+  drawImage(prompt: string, shape: ImageShape, label?: string, edit?: ImageEdit): Promise<string>;
+  /** Приглушить звук компьютера на время диктовки и вернуть его. */
+  hush(on: boolean): Promise<unknown>;
+  getImageJob(id: string): Promise<ImageJob>;
+  cancelImageJob(id: string): Promise<void>;
+  /** Галерея: все нарисованные картинки, новые сверху. */
+  listImages(): Promise<GalleryImage[]>;
+  deleteImage(id: string): Promise<void>;
+  /** Адрес файла картинки из галереи. */
+  imageUrl(id: string): string;
   /** «Попробовать снова» на экране ошибки запуска. */
   retryStart(): Promise<void>;
-  /** Видеокарта; null — нет NVIDIA или данных ещё нет. */
+  /** Видеокарта; null — отдельной видеокарты нет или данных ещё нет. */
   getGpu(): Promise<GpuInfo | null>;
   /** «Освободить видеокарту»: выгрузить модель. Ошибка — с понятным текстом. */
   unloadModel(): Promise<void>;
@@ -579,6 +725,10 @@ export interface SynapaneApi {
 
   getAppInfo(): Promise<AppInfo>;
 
+  checkUpdate(): Promise<UpdateInfo>;
+  startUpdate(): Promise<unknown>;
+  getUpdate(): Promise<UpdateState & { current: string }>;
+
   getSettings(): Promise<Settings>;
   saveSettings(s: Settings): Promise<void>;
   /** Удалить все чаты (проекты остаются). */
@@ -599,6 +749,12 @@ export interface SynapaneApi {
   openFile(folder: string, path: string, reveal?: boolean): Promise<void>;
   /** Папка для документов из обычного чата (Документы\Synapane\Файлы). */
   docsFolder(): Promise<string>;
+
+  /** Что модели помнят о пользователе (на экране не показываем). */
+  getMemory(): Promise<string[]>;
+  /** Выполнить вызов remember. */
+  remember(args: Record<string, unknown>): Promise<ToolResult>;
+  clearMemory(): Promise<void>;
   /** Вернуть файлы, как были до ответа модели. */
   undoTurn(turn: string): Promise<{ restored: string[]; failed: string[] }>;
   /** Адрес просмотра файла из рабочей папки (сайт index.html) — открывается в панели справа. */
