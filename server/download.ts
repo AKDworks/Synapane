@@ -61,7 +61,11 @@ function m(id: string, name: string, family: string, desc: string, repo: string,
   };
 }
 
-export const catalog = (): CatalogModel[] => CATALOG.map(({ repo: _r, base: _b, files: _f, ...m }) => m);
+export const catalog = (): CatalogModel[] =>
+  CATALOG.map(({ repo: _r, base: _b, files: _f, ...m }) => {
+    const path = downloadedModel(m.id);
+    return path ? { ...m, path, diskMb: diskMb(m.id) } : m;
+  });
 
 /** files — что качает загрузка: при отмене это удаляется вместе с недокачанными кусками. */
 const jobs = new Map<string, DownloadState & { abort?: AbortController; files?: string[] }>();
@@ -425,7 +429,7 @@ const voiceReady = (m: { id: string; archive: string }) => fs.existsSync(path.jo
 export const voiceModels = (): VoiceModel[] =>
   VOICE.map(({ archive: _a, kind: _k, ...v }) => {
     const m = VOICE.find((x) => x.id === v.id)!;
-    return voiceReady(m) ? { ...v, path: voicePath(m) } : v;
+    return voiceReady(m) ? { ...v, path: voicePath(m), diskMb: diskMb(m.id) } : v;
   });
 
 /** Скачанная модель: папка с файлами и как её запускать. */
@@ -546,7 +550,7 @@ export const imageModels = (): ImageModel[] =>
     const fits = gpu ? { fits: gpu.totalMb >= files.reduce((s, f) => s + (f.forEdit ? 0 : f.mb), 0) + VRAM_SPARE } : {};
     if (!imageReady({ files })) return { ...m, ...fits };
     const missing = files.filter((f) => !fs.existsSync(imageFile(f))).reduce((s, f) => s + f.mb, 0);
-    return { ...m, ...fits, ...(missing ? { editMissingMb: missing } : {}), path: imageFile(files[0]) };
+    return { ...m, ...fits, ...(missing ? { editMissingMb: missing } : {}), path: imageFile(files[0]), diskMb: diskMb(m.id) };
   });
 export const isImageModel = (id: string) => IMAGE.some((x) => x.id === id);
 
@@ -643,4 +647,51 @@ export async function startImageDownload(id: string) {
     }
     return imageFile(m.files[0]);
   });
+}
+
+// ---------- Удаление ----------
+
+/**
+ * Что стирается вместе с моделью: только то, что скачал сам Synapane. Файл, который нужен ещё одной модели
+ * для картинок (скачанной или недокачанной), остаётся.
+ */
+function modelFiles(id: string): string[] {
+  const voice = VOICE.find((x) => x.id === id);
+  if (voice) return [path.join(voiceDir(), voice.id)];
+  const image = IMAGE.find((x) => x.id === id);
+  if (image) {
+    const others = IMAGE.filter((x) => x.id !== id && (imageReady(x) || jobs.has(x.id)));
+    const needed = new Set(others.flatMap((x) => x.files.map(imageFile)));
+    return image.files.map(imageFile).filter((f) => !needed.has(f));
+  }
+  const chat = CATALOG.find((x) => x.id === id);
+  return (chat?.files ?? []).map((f) => path.join(modelsDir(), id, path.basename(f.path)));
+}
+
+/** Сколько места освободится, МБ. */
+function diskMb(id: string): number {
+  const size = (p: string): number => {
+    try {
+      const st = fs.statSync(p);
+      return st.isDirectory() ? fs.readdirSync(p).reduce((s, n) => s + size(path.join(p, n)), 0) : st.size;
+    } catch {
+      return 0;
+    }
+  };
+  return Math.round(modelFiles(id).reduce((s, f) => s + size(f), 0) / MB);
+}
+
+export async function deleteModel(id: string) {
+  if (jobs.get(id)?.state === 'running') throw new Error('Модель ещё скачивается. Сначала остановите загрузку.');
+  const files = modelFiles(id);
+  if (!files.length) throw new Error('Эту модель скачивал не Synapane. Удалите её через Проводник.');
+  try {
+    for (const f of files)
+      for (const x of [f, f + '.part', f + '.part.json']) await fsp.rm(x, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+  } catch {
+    throw new Error('Файл модели занят другой программой. Закройте её и попробуйте снова.');
+  }
+  jobs.delete(id);
+  // Папка модели чата: если там лежит что-то ещё, она останется
+  if (CATALOG.some((x) => x.id === id)) await fsp.rmdir(path.join(modelsDir(), id)).catch(() => {});
 }

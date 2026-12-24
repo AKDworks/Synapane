@@ -15,16 +15,16 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Llama, type LlamaConfig } from './llama.ts';
 import { GpuMonitor, gpuMemory, gpuSummary } from './gpu.ts';
-import { Store, safeId } from './store.ts';
+import { CHAT_IMAGES, IMAGE_MIME, Store, safeId } from './store.ts';
 import { Memory } from './memory.ts';
 import { Folders, docsFolder, newFolder, openDocument, openOnTop, pickFile, pickFolder, previewFile, runTool, setUndoDir, undoTurn } from './agent.ts';
-import { stopAllCommands } from './terminal.ts';
+import { stopAllCommands, stopAllCommandsNow, stopFolderCommands, stopOtherCommands } from './terminal.ts';
 import { findModels, findServer, loraNear, modelsIn } from './setup.ts';
 import {
   cancelDownload,
   catalog,
+  deleteModel,
   discardDownload,
-  downloadedModel,
   downloads,
   imageModels,
   imagesDir,
@@ -40,7 +40,7 @@ import {
   voiceDir,
   voiceModels,
 } from './download.ts';
-import { cancelImage, deleteImage, imageFilePath, imageJob, imagesIdle, initImages, listImages, startImage, stopImages } from './images.ts';
+import { cancelImage, deleteImage, imageFilePath, imageJob, imagesIdle, initImages, isDrawing, listImages, startImage, stopImages } from './images.ts';
 import { checkUpdate, startUpdate, updateState } from './update.ts';
 import { hush, stopHush } from './hush.ts';
 import { stopVoice, transcribe } from './voice.ts';
@@ -558,15 +558,31 @@ async function serveStatic(urlPath: string, res: http.ServerResponse) {
   res.end(body);
 }
 
+/** В чате вместо картинки ссылка на файл — модели отдаём саму картинку. */
+async function withChatImages(body: string): Promise<string> {
+  if (!body.includes(CHAT_IMAGES)) return body;
+  const data = JSON.parse(body);
+  for (const m of data.messages ?? []) {
+    if (!Array.isArray(m.content)) continue;
+    for (const [i, part] of m.content.entries()) {
+      if (part?.type !== 'image_url') continue;
+      const url = await store.inlineImage(String(part.image_url?.url ?? ''));
+      m.content[i] = url ? { type: 'image_url', image_url: { url } } : { type: 'text', text: '[картинка не сохранилась]' };
+    }
+  }
+  return JSON.stringify(data);
+}
+
 /** Сообщения уходят в модель, ответ кусочками идёт обратно в окно. */
 async function proxyCompletions(req: http.IncomingMessage, res: http.ServerResponse) {
   // Идёт рисование — модель чата ждёт, пока движок картинок закончит и отдаст память
   await imagesIdle();
+  freed = false;
   // Модель выгрузили кнопкой «Освободить» — сначала загружаем её снова
   if (llama.status.state === 'ready' && llama.status.asleep) await llama.wake();
   else if (llama.status.state === 'loading') await llama.wake();
   if (llama.status.state !== 'ready') return sendJson(res, { error: 'Модель ещё не загрузилась' }, 503);
-  const body = await readBody(req);
+  const body = await withChatImages(await readBody(req));
   const ac = new AbortController();
   // Нажали «стоп» или закрыли окно — обрываем запрос, и llama-server перестаёт писать
   res.on('close', () => ac.abort());
@@ -610,18 +626,22 @@ let aliveCount = 0;
 let everConnected = false;
 let lastDisconnect = 0;
 let activeStreams = 0;
+/** Открытые окна: им говорим, что модель уснула. */
+const windows = new Set<http.ServerResponse>();
 
 function keepAlive(res: http.ServerResponse, standalone: boolean) {
   if (standalone) confirmApp();
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
   res.write(': ok\n\n');
   aliveCount++;
+  windows.add(res);
   everConnected = true;
   const ping = setInterval(() => res.write(': ping\n\n'), 15_000);
   // Именно res: у запроса «close» срабатывает сразу после чтения, а у ответа — только при обрыве связи
   res.on('close', () => {
     clearInterval(ping);
     aliveCount--;
+    windows.delete(res);
     // Окно закрыли посреди диктовки — возвращаем громкость
     if (aliveCount === 0) hush(false);
     lastDisconnect = Date.now();
@@ -641,6 +661,52 @@ function sameOrigin(req: http.IncomingMessage, type = 'application/json'): boole
   // Точный адрес окна Synapane — вместе с портом. Сайт, который агент запустил на localhost:5173,
   // тоже «localhost», но отдавать команды Synapane не должен.
   return origin === `http://127.0.0.1:${cfg.port}` || origin === `http://localhost:${cfg.port}`;
+}
+
+// ---------- Сон модели ----------
+/** Сколько ответов модель пишет и инструментов выполняет сейчас, вместе с ожиданием первого слова. */
+let working = 0;
+/** Когда моделью пользовались в последний раз. */
+let lastUsed = Date.now();
+
+async function whileWorking<T>(job: () => Promise<T>): Promise<T> {
+  working++;
+  try {
+    return await job();
+  } finally {
+    working--;
+    lastUsed = Date.now();
+  }
+}
+
+/** Давно ничего не просили — модель освобождает видеокарту, а с новым сообщением загрузится сама. */
+setInterval(async () => {
+  const minutes = store.settings.model.sleepMinutes;
+  // Загрузка и рисование — тоже дело: отсчёт начинается после них
+  if (working || isDrawing() || llama.status.state !== 'ready' || llama.status.asleep) return void (lastUsed = Date.now());
+  if (!(minutes > 0) || Date.now() - lastUsed < minutes * 60_000) return;
+  if (!(await llama.sleep())) return;
+  log('Модель уснула: ей не пользовались', minutes, 'мин');
+  for (const w of windows) w.write('event: sleep\ndata: 1\n\n');
+}, 5000);
+
+// ---------- Команды агента в закрытых папках ----------
+/** Папка, открытая сейчас в окне. */
+let openFolder: string | null = null;
+/** Видеокарту освободили кнопкой и модель ещё не вернули. */
+let freed = false;
+
+function logStopped(what: Promise<number>) {
+  what.then((n) => n && log('Остановил фоновые команды агента:', n)).catch((e) => log('Команды агента не остановились:', String(e)));
+}
+/** Видеокарта свободна, папка закрыта — человек закончил работу, запущенное в ней больше не нужно. */
+function stopClosedFolders() {
+  if (freed && llama.status.state === 'ready' && llama.status.asleep) logStopped(stopOtherCommands(openFolder));
+}
+/** Чаты удалили: папка, которой больше нет ни в чатах, ни в проектах, закрыта. */
+function stopForgotten(gone: (string | undefined)[]) {
+  const used = new Set([...store.chats.values(), ...store.projects.values()].map((x) => x.folder?.toLowerCase()));
+  for (const f of new Set(gone)) if (f && !used.has(f.toLowerCase())) logStopped(stopFolderCommands(f));
 }
 
 async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
@@ -701,7 +767,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       baseContextSize: cfg.llama.contextSize,
       contextScale: store.settings.model.contextScale,
       name: store.settings.profile.name,
-      catalog: catalog().map((c) => ({ ...c, path: downloadedModel(c.id) ?? undefined })),
+      catalog: catalog(),
       downloads: downloads(),
     };
     return sendJson(res, info);
@@ -725,6 +791,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (!model || !(inside(voiceDir()) || inside(imagesDir()) || /\.gguf$/i.test(model)) || !fs.existsSync(model))
       return sendJson(res, { error: 'Не нашёл файл модели.' }, 400);
     openOnTop(path.resolve(model), true);
+    return sendJson(res, { ok: true });
+  }
+  // Удалить скачанную модель: чата, для картинок или голоса
+  if (p === '/api/model/delete' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const id = String((JSON.parse(await readBody(req)) as { id: string }).id);
+    if (cfg.llama.model && path.dirname(path.resolve(cfg.llama.model)).toLowerCase() === path.join(modelsDir(), id).toLowerCase())
+      return sendJson(res, { error: 'Эта модель сейчас включена. Сначала включите другую.' }, 409);
+    if (isImageModel(id) && isDrawing()) return sendJson(res, { error: 'Дождитесь, пока закончится рисование.' }, 409);
+    if (isVoiceModel(id)) stopVoice();
+    try {
+      await deleteModel(id);
+    } catch (e) {
+      return sendJson(res, { error: (e as Error).message }, 400);
+    }
+    log('Модель удалена:', id);
     return sendJson(res, { ok: true });
   }
   // Голосовой ввод: модели и распознавание (звук 16 кГц, моно, float32)
@@ -884,10 +966,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const why = await llama.unload();
     if (why) return sendJson(res, { error: why }, 409);
     log('Модель выгружена кнопкой «Освободить»');
+    freed = true;
+    stopClosedFolders();
     return sendJson(res, { ok: true });
   }
   if (p === '/api/model/wake' && m === 'POST') {
     if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    freed = false;
     runModel(imagesIdle().then(() => llama.wake()));
     return sendJson(res, { ok: true });
   }
@@ -905,13 +990,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   // Модель работает только по просьбе окна Synapane — чужой сайт в браузере не может гонять её вхолостую
   if (p === '/api/chat/completions' && m === 'POST') {
     if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
-    return proxyCompletions(req, res);
+    return whileWorking(() => proxyCompletions(req, res));
+  }
+
+  // Картинки из чатов
+  if (p === '/api/chat-images' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    return sendJson(res, { url: await store.keepImage(String(JSON.parse(await readBody(req)).image ?? '')) });
+  }
+  if (p.startsWith(CHAT_IMAGES) && m === 'GET') {
+    const file = store.imageFile(p.slice(CHAT_IMAGES.length));
+    const data = file && (await fsp.readFile(file).catch(() => null));
+    if (!data) return sendJson(res, { error: 'Нет такой картинки' }, 404);
+    res.writeHead(200, { 'content-type': IMAGE_MIME[path.extname(file).slice(1)], 'cache-control': 'max-age=31536000, immutable' });
+    return res.end(data);
   }
 
   // Чаты
   if (p === '/api/chats' && m === 'GET') return sendJson(res, listChatSummaries(store.chats.values()));
   if (p === '/api/chats' && m === 'DELETE') {
+    const gone = [...store.chats.values()].map((c) => c.folder);
     await store.deleteAllChats();
+    stopForgotten(gone);
     return sendJson(res, { ok: true });
   }
   if (p === '/api/search') return sendJson(res, searchChats(store.chats.values(), url.searchParams.get('q') ?? ''));
@@ -919,13 +1019,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   if (p.startsWith('/api/chats/')) {
     const id = idOf('/api/chats/');
     if (!id) return sendJson(res, { error: 'Неверный id' }, 400);
-    if (m === 'GET') return sendJson(res, store.chats.get(id) ?? null);
+    if (m === 'GET') {
+      const chat = store.chats.get(id);
+      return sendJson(res, chat && url.searchParams.has('full') ? await store.withImages(chat) : (chat ?? null));
+    }
     if (m === 'PUT') {
       await store.saveChat({ ...JSON.parse(await readBody(req)), id });
       return sendJson(res, { ok: true });
     }
     if (m === 'DELETE') {
+      const gone = store.chats.get(id)?.folder;
       await store.deleteChat(id);
+      stopForgotten([gone]);
       return sendJson(res, { ok: true });
     }
   }
@@ -942,13 +1047,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       return sendJson(res, { ok: true });
     }
     if (m === 'DELETE') {
+      const folder = store.projects.get(id)?.folder;
       await store.deleteProject(id);
+      if (folder) logStopped(stopFolderCommands(folder));
       return sendJson(res, { ok: true });
     }
   }
 
   // Рабочая папка: выбор в окне Windows и инструменты модели
   if (p === '/api/folders' && m === 'GET') return sendJson(res, folders.list());
+  if (p === '/api/folders/open' && m === 'POST') {
+    if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
+    const { folder } = JSON.parse(await readBody(req));
+    openFolder = typeof folder === 'string' && folder ? folder : null;
+    stopClosedFolders();
+    return sendJson(res, { ok: true });
+  }
   // «Открыть» документ (Word, PowerPoint…) или «Показать в папке»
   if (p === '/api/files/open' && m === 'POST') {
     if (!sameOrigin(req)) return sendJson(res, { error: 'Нет доступа' }, 403);
@@ -1007,7 +1121,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const ac = new AbortController();
     res.on('close', () => !res.writableEnded && ac.abort());
     if (name === 'run_command') log('Команда:', folder, String(args?.command ?? '').slice(0, 300));
-    const result = await runTool(folders, folder, name, args, { turn: typeof turn === 'string' ? turn : undefined, signal: ac.signal });
+    const result = await whileWorking(() => runTool(folders, folder, name, args, { turn: typeof turn === 'string' ? turn : undefined, signal: ac.signal }));
     if (name !== 'list_files' && name !== 'read_file' && name !== 'read_output')
       log(`Инструмент ${name}:`, String(args?.path ?? args?.from ?? ''), result.ok ? 'ок' : result.output.slice(-300));
     return sendJson(res, result);
@@ -1047,18 +1161,19 @@ function shutdown(reason: string) {
   log('Выключаюсь:', reason);
   llama.stop();
   gpu.stop();
-  stopAllCommands();
   stopVoice();
   stopHush();
   stopImages();
   server.close();
-  setTimeout(() => process.exit(0), 300);
+  // Ждём, пока остановится запущенное агентом: иначе оно останется работать и не даст удалить папку
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  void Promise.all([wait(300), Promise.race([stopAllCommands().catch(() => {}), wait(8000)])]).then(() => process.exit(0));
 }
 process.on('SIGINT', () => shutdown('Ctrl+C'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('exit', () => {
   llama.stop();
-  stopAllCommands();
+  stopAllCommandsNow();
   stopVoice();
   stopImages();
 });

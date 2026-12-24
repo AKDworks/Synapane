@@ -183,14 +183,14 @@ function ToolRow({ run }: { run: ToolRun }) {
                 <I.External size={14} className="open-chip-icon" />
                 <span className="open-chip-label">Открыть</span>
               </button>
-              <button className="icon-btn small tool-open" aria-label="Показать в папке" onClick={() => openFile(run.info!.folder!, run.info!.file!, true)}>
+              <button className="icon-btn small tool-open" aria-label="Показать в папке" data-tip="" onClick={() => openFile(run.info!.folder!, run.info!.file!, true)}>
                 <I.Folder size={15} />
               </button>
             </>
           )}
           {extras &&
             (expandable ? (
-              <button className={'tool-more' + (open ? ' open' : '')} aria-label="Подробности" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+              <button className={'tool-more' + (open ? ' open' : '')} aria-label="Подробности" data-tip="" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
                 <I.Chevron size={15} className="tool-chevron" />
               </button>
             ) : (
@@ -213,10 +213,10 @@ function ToolRow({ run }: { run: ToolRun }) {
                   <img src={api.imageUrl(run.info.image)} alt="" onError={() => setBroken(true)} />
                 </button>
                 {/* В углу при наведении: посмотреть целиком и скачать — как на странице «Изображения» */}
-                <button className="tile-eye second" aria-label="Посмотреть картинку" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
+                <button className="tile-eye second" aria-label="Посмотреть картинку" data-tip="" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
                   <I.Eye size={16} />
                 </button>
-                <a className="tile-eye" aria-label="Скачать картинку" href={api.imageUrl(run.info.image)} download={`synapane-${run.info.image}.png`}>
+                <a className="tile-eye" aria-label="Скачать картинку" data-tip="" href={api.imageUrl(run.info.image)} download={`synapane-${run.info.image}.png`}>
                   <I.Download size={15} />
                 </a>
               </>

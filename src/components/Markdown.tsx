@@ -6,6 +6,7 @@ import rehypeHighlight from 'rehype-highlight';
 import * as I from '../icons';
 import { copyText } from '../utils';
 import { artifactKey, extractArtifacts, type Artifact } from '../artifacts';
+import { splitMarkdown } from '../markdown-blocks';
 import { ArtifactCard, ArtifactContext } from './Artifact';
 
 function CodeBlock({ children }: { children?: ReactNode }) {
@@ -44,13 +45,15 @@ function CodeBlock({ children }: { children?: ReactNode }) {
  * Данные о текущем сообщении приходят через контекст.
  */
 const MdCtx = createContext<{ artifacts: Artifact[]; messageId?: string }>({ artifacts: [] });
+/** Где в тексте сообщения начинается этот кусок. */
+const StartCtx = createContext(0);
 
 const COMPONENTS: Components = {
   pre: function Pre({ node, children }) {
     const { artifacts, messageId } = useContext(MdCtx);
     const { resolved } = useContext(ArtifactContext);
-    const offset = node?.position?.start.offset;
-    const local = artifacts.find((a) => a.start === offset);
+    const start = useContext(StartCtx) + (node?.position?.start.offset ?? NaN);
+    const local = artifacts.find((a) => a.start === start);
     if (local && messageId) {
       // С учётом истории чата: номер версии, применённые правки
       const art = resolved.get(artifactKey(messageId, local.start)) ?? local;
@@ -74,6 +77,17 @@ const REHYPE: NonNullable<Parameters<typeof ReactMarkdown>[0]['rehypePlugins']> 
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
 
+/** Один кусок ответа. Его текст не изменился — заново он не разбирается. */
+const Block = memo(function Block({ start, text, plain }: { start: number; text: string; plain: boolean }) {
+  return (
+    <StartCtx.Provider value={start}>
+      <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={plain ? undefined : REHYPE} components={COMPONENTS}>
+        {text}
+      </ReactMarkdown>
+    </StartCtx.Provider>
+  );
+});
+
 export const Markdown = memo(function Markdown({
   text,
   streaming,
@@ -88,9 +102,10 @@ export const Markdown = memo(function Markdown({
   return (
     <MdCtx.Provider value={{ artifacts, messageId }}>
       <div className={'md' + (streaming ? ' streaming' : '')}>
-        <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={REHYPE} components={COMPONENTS}>
-          {text}
-        </ReactMarkdown>
+        {splitMarkdown(text).map((b, i) => (
+          // Вместо кода артефакта видна карточка — раскрашивать его незачем
+          <Block key={i} start={b.start} text={b.text} plain={artifacts.some((a) => a.start === b.start) && (b.text.match(/^\s*(```|~~~)/gm)?.length ?? 0) <= 2} />
+        ))}
       </div>
     </MdCtx.Provider>
   );

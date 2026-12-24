@@ -41,10 +41,10 @@ export function ChatActions({
   const shown = all ? results : results.slice(0, PREVIEW);
   return (
     <div className="chat-actions" ref={ref}>
-      <button className={'icon-btn small' + (open ? ' on' : '')} aria-label="Результаты" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+      <button className={'icon-btn small' + (open ? ' on' : '')} aria-label="Результаты" data-tip="" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <I.ListFiles size={17} />
       </button>
-      <button className={'icon-btn small' + (panelOpen ? ' on' : '')} aria-label={panelOpen ? 'Скрыть боковую панель' : 'Показать боковую панель'} onClick={onTogglePanel}>
+      <button className={'icon-btn small' + (panelOpen ? ' on' : '')} aria-label={panelOpen ? 'Скрыть боковую панель' : 'Показать боковую панель'} data-tip="" onClick={onTogglePanel}>
         <I.PanelRight size={17} />
       </button>
       <Presence when={open}>{() => (

@@ -91,6 +91,7 @@ export function GpuMeter({
       role="button"
       aria-expanded={open}
       aria-label={`Видеокарта: свободно ${gb(free)} ГБ из ${Math.round(gpu.totalMb / 1024)}`}
+      data-tip=""
       onClick={(e: MouseEvent) => !(e.target as HTMLElement).closest('.gpu-pop') && setOpen((o) => !o)}
       onKeyDown={(e: KeyboardEvent) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), setOpen((o) => !o))}
     >

@@ -109,7 +109,7 @@ export interface StoredMessage {
   undone?: boolean;
   role: 'user' | 'assistant';
   content: string;
-  /** Картинки как data:URL (так же уходят в модель). */
+  /** Картинки: ссылка на файл помощника, у только что приложенных — data:URL. */
   images?: string[];
   files?: AttachedFile[];
   reasoning?: string;
@@ -329,6 +329,8 @@ export interface Settings {
     contextScale: ContextScale;
     /** Ускорение: держать самые нужные части MoE-модели в видеопамяти. */
     boost: boolean;
+    /** Через сколько минут без дела модель сама освобождает видеокарту; 0 — никогда. */
+    sleepMinutes: number;
     /** Первоначальная настройка пройдена. Нет — сначала показываем её, модель не запускаем. */
     setupDone: boolean;
   };
@@ -358,7 +360,7 @@ export const DEFAULT_SETTINGS: Settings = {
     notify: true,
   },
   chat: { reasoning: 'low', temperature: 0.7, maxTokens: 0, autoCompact: true },
-  model: { contextScale: 4, boost: false, setupDone: false },
+  model: { contextScale: 4, boost: false, sleepMinutes: 15, setupDone: false },
   agent: { mode: 'auto' },
 };
 
@@ -485,6 +487,8 @@ export interface CatalogModel extends ModelCaps {
   sizeMb: number;
   /** Уже скачана — путь к файлу модели. */
   path?: string;
+  /** Сколько места освободит удаление, МБ. */
+  diskMb?: number;
   /** Квантование: Q4_K_M, IQ3_M… */
   quant?: string;
 }
@@ -502,6 +506,7 @@ export interface VoiceModel {
   sizeMb: number;
   /** Скачана — папка с моделью. */
   path?: string;
+  diskMb?: number;
 }
 
 /** Модель для картинок (движок stable-diffusion.cpp). Скачивается одной карточкой, хотя файлов у неё три. */
@@ -524,6 +529,7 @@ export interface ImageModel {
   fits?: boolean;
   /** Скачана — файл самой модели. */
   path?: string;
+  diskMb?: number;
 }
 
 /** Форма картинки: квадрат, портрет (вертикальная) или пейзаж (горизонтальная). */
@@ -647,7 +653,7 @@ export type ModelStatus =
       noTools?: boolean;
       /** Ускорение включено в настройках: работает ли оно с этой моделью, а если нет, то почему. */
       boost?: { on: boolean; why?: string };
-      /** Модель выгружена кнопкой «Освободить»: загрузится снова при следующем сообщении. */
+      /** Модель уснула или выгружена кнопкой «Освободить»: загрузится снова при следующем сообщении. */
       asleep?: boolean;
       /** Synapane только запустился и модель ещё не загружали: окно спрашивает, с какой работать. */
       idle?: boolean;
@@ -682,6 +688,8 @@ export interface SynapaneApi {
   switchModel(model: string): Promise<void>;
   /** Включить или выключить дополнение LoRA у текущей модели. */
   setLora(on: boolean): Promise<void>;
+  /** Стереть скачанную модель с диска. */
+  deleteModel(id: string): Promise<void>;
   /** Показать файл модели в Проводнике. */
   revealModel(model: string): Promise<void>;
   /** Модели для голосового ввода (скачиваются тем же startDownload). */
@@ -716,7 +724,10 @@ export interface SynapaneApi {
   chatCompletions(req: ChatCompletionRequest, signal: AbortSignal): Promise<ReadableStream<Uint8Array>>;
 
   listChats(): Promise<ChatSummary[]>;
-  getChat(id: string): Promise<StoredChat | null>;
+  /** full — вместе с самими картинками, а не ссылками на них (для экспорта). */
+  getChat(id: string, full?: boolean): Promise<StoredChat | null>;
+  /** Сохранить приложенную картинку файлом; вернёт ссылку, которая и хранится в чате. */
+  keepImage(dataUrl: string): Promise<string>;
   saveChat(chat: StoredChat): Promise<void>;
   deleteChat(id: string): Promise<void>;
   /** Поиск по названиям и тексту всех чатов. */
@@ -747,6 +758,8 @@ export interface SynapaneApi {
   newFolder(name: string): Promise<string>;
   /** Папки, которые уже выбирали (новые сверху). Только в них модель может работать. */
   listFolders(): Promise<string[]>;
+  /** Какая папка открыта в окне: команды агента в закрытых папках помощник останавливает, когда видеокарту освободили. */
+  setOpenFolder(folder: string | null): Promise<void>;
   /** Открыть Synapane в браузере по умолчанию и дальше запускаться так же (вместо приложения). */
   openInBrowser(): Promise<void>;
   /** Выполнить инструмент модели внутри рабочей папки. */
@@ -771,5 +784,5 @@ export interface SynapaneApi {
    * Постоянная связь окна с помощником. Пока она есть — модель работает; окно закрыли — связь рвётся,
    * и помощник выключает модель. onChange сообщает, есть ли связь сейчас. Возвращает «отключиться».
    */
-  keepAlive(onChange: (connected: boolean) => void): () => void;
+  keepAlive(onChange: (connected: boolean) => void, onSleep: () => void): () => void;
 }

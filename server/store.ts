@@ -1,10 +1,12 @@
 /*
  * Хранилище на диске: обычные JSON-файлы в папке data/.
  *   data/chats/<id>.json     — чаты
+ *   data/chats/images/       — картинки из чатов; в самом чате только ссылка на файл
  *   data/projects/<id>.json  — проекты
  *   data/settings.json       — настройки
  * Всё держим ещё и в памяти, чтобы список и поиск работали мгновенно.
  */
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { withDefaults, type Project, type Settings, type StoredChat } from '../src/api/types.ts';
@@ -12,18 +14,20 @@ import { withDefaults, type Project, type Settings, type StoredChat } from '../s
 /** id попадает в имя файла — пускаем только безопасные символы. */
 export const safeId = (id: string) => /^[\w-]{1,80}$/.test(id);
 
-async function readJsonDir<T>(dir: string): Promise<T[]> {
+async function readJsonDir<T>(dir: string): Promise<{ items: T[]; damaged: number }> {
   await fs.mkdir(dir, { recursive: true });
-  const out: T[] = [];
+  const items: T[] = [];
+  let damaged = 0;
   for (const f of await fs.readdir(dir)) {
     if (!f.endsWith('.json')) continue;
     try {
-      out.push(JSON.parse(await fs.readFile(path.join(dir, f), 'utf8')));
+      items.push(JSON.parse(await fs.readFile(path.join(dir, f), 'utf8')));
     } catch {
       // Повреждённый файл не должен ломать запуск — просто пропускаем
+      damaged++;
     }
   }
-  return out;
+  return { items, damaged };
 }
 
 /** Запись через временный файл: если компьютер выключится посреди записи, старый файл останется целым. */
@@ -33,23 +37,54 @@ async function writeJson(file: string, data: unknown) {
   await fs.rename(tmp, file);
 }
 
+// ---------- Картинки из чатов ----------
+
+/** Так картинка записана в чате: /api/chat-images/<хеш>.png */
+export const CHAT_IMAGES = '/api/chat-images/';
+const IMAGE_NAME = /^[a-f0-9]{32}\.(png|jpg|webp|gif)$/;
+export const IMAGE_MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+
+/** Имя файла из ссылки; undefined — это не наша картинка. */
+function imageName(url: string): string | undefined {
+  const name = url.startsWith(CHAT_IMAGES) ? url.slice(CHAT_IMAGES.length) : '';
+  return IMAGE_NAME.test(name) ? name : undefined;
+}
+
+const imageNames = (c: StoredChat) => (c.messages ?? []).flatMap((m) => m.images ?? []).flatMap((u) => imageName(u) ?? []);
+
 export class Store {
   chats = new Map<string, StoredChat>();
   projects = new Map<string, Project>();
   settings!: Settings;
   private chatsDir: string;
+  private imagesDir: string;
   private projectsDir: string;
   private settingsFile: string;
 
   constructor(dataDir: string) {
     this.chatsDir = path.join(dataDir, 'chats');
+    this.imagesDir = path.join(this.chatsDir, 'images');
     this.projectsDir = path.join(dataDir, 'projects');
     this.settingsFile = path.join(dataDir, 'settings.json');
   }
 
   async load() {
-    for (const c of await readJsonDir<StoredChat>(this.chatsDir)) if (safeId(c.id)) this.chats.set(c.id, c);
-    for (const p of await readJsonDir<Project>(this.projectsDir)) if (safeId(p.id)) this.projects.set(p.id, p);
+    const chats = await readJsonDir<StoredChat>(this.chatsDir);
+    for (const c of chats.items) {
+      if (!safeId(c.id)) continue;
+      this.chats.set(c.id, c);
+      try {
+        // Чаты до 0.3.2 хранили картинки внутри себя — выносим их один раз
+        const light = await this.withoutImages(c);
+        if (light !== c) await this.saveChat(light);
+      } catch {
+        // не получилось записать (нет места) — чат остаётся как был
+        this.chats.set(c.id, c);
+      }
+    }
+    // Есть нечитаемый чат — ничего не убираем: картинки могут быть его
+    if (!chats.damaged) await this.removeLostImages();
+    for (const p of (await readJsonDir<Project>(this.projectsDir)).items) if (safeId(p.id)) this.projects.set(p.id, p);
     try {
       this.settings = withDefaults(JSON.parse(await fs.readFile(this.settingsFile, 'utf8')));
     } catch {
@@ -57,14 +92,103 @@ export class Store {
     }
   }
 
-  async saveChat(c: StoredChat) {
-    this.chats.set(c.id, c);
-    await writeJson(path.join(this.chatsDir, c.id + '.json'), c);
+  /** Сохраняет картинку файлом и возвращает ссылку на неё. Одинаковые картинки хранятся один раз. */
+  async keepImage(src: string): Promise<string> {
+    const head = /^data:image\/(png|jpeg|webp|gif);base64,/.exec(src.slice(0, 40));
+    if (!head) return src;
+    const b64 = src.slice(head[0].length);
+    const data = Buffer.from(b64, 'base64');
+    // Запись нестандартная, и точь-в-точь её не восстановить — оставляем картинку в чате
+    if (!data.length || data.toString('base64') !== b64) return src;
+    const name = createHash('sha256').update(data).digest('hex').slice(0, 32) + '.' + (head[1] === 'jpeg' ? 'jpg' : head[1]);
+    const file = path.join(this.imagesDir, name);
+    const size = await fs.stat(file).then((s) => s.size, () => -1);
+    if (size !== data.length) {
+      await fs.mkdir(this.imagesDir, { recursive: true });
+      const tmp = `${file}.${randomUUID()}.tmp`;
+      // flush: из чата картинка сейчас исчезнет, поэтому файл должен точно лечь на диск
+      await fs.writeFile(tmp, data, { flush: true });
+      await fs.rename(tmp, file);
+    }
+    return CHAT_IMAGES + name;
   }
 
-  async deleteChat(id: string) {
+  /** Файл картинки по имени из ссылки. */
+  imageFile(name: string): string | undefined {
+    return IMAGE_NAME.test(name) ? path.join(this.imagesDir, name) : undefined;
+  }
+
+  /** Ссылка → сама картинка (data URL): для модели и для экспорта. null — файла нет. */
+  async inlineImage(url: string): Promise<string | null> {
+    const name = imageName(url);
+    if (!name) return url;
+    try {
+      const data = await fs.readFile(path.join(this.imagesDir, name));
+      return `data:${IMAGE_MIME[name.split('.')[1]]};base64,${data.toString('base64')}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async mapImages(c: StoredChat, fn: (src: string) => Promise<string | null>): Promise<StoredChat> {
+    let changed = false;
+    const messages = [];
+    for (const m of c.messages ?? []) {
+      if (!m.images?.length) {
+        messages.push(m);
+        continue;
+      }
+      const images = [];
+      for (const src of m.images) images.push((await fn(src)) ?? src);
+      if (images.every((x, i) => x === m.images![i])) messages.push(m);
+      else {
+        changed = true;
+        messages.push({ ...m, images });
+      }
+    }
+    return changed ? { ...c, messages } : c;
+  }
+
+  private withoutImages = (c: StoredChat) => this.mapImages(c, (src) => this.keepImage(src));
+  /** Чат целиком, с картинками внутри — для экспорта. */
+  withImages = (c: StoredChat) => this.mapImages(c, (url) => this.inlineImage(url));
+
+  /** Картинки, которых больше нет ни в одном чате (сообщение изменили, чат не сохранился). */
+  private async removeLostImages() {
+    const used = new Set([...this.chats.values()].flatMap(imageNames));
+    for (const f of await fs.readdir(this.imagesDir).catch(() => []))
+      if (f.endsWith('.tmp') || (IMAGE_NAME.test(f) && !used.has(f))) await fs.rm(path.join(this.imagesDir, f), { force: true }).catch(() => {});
+  }
+
+  /** Запись и удаление чатов — строго по очереди: иначе старая версия чата может лечь поверх новой. */
+  private queue: Promise<unknown> = Promise.resolve();
+  private inTurn<T>(job: () => Promise<T>): Promise<T> {
+    const done = this.queue.then(job);
+    this.queue = done.catch(() => {});
+    return done;
+  }
+
+  saveChat(chat: StoredChat) {
+    return this.inTurn(async () => {
+      const c = await this.withoutImages(chat);
+      this.chats.set(c.id, c);
+      await writeJson(path.join(this.chatsDir, c.id + '.json'), c);
+    });
+  }
+
+  deleteChat(id: string) {
+    return this.inTurn(() => this.removeChat(id));
+  }
+
+  private async removeChat(id: string) {
+    const gone = this.chats.get(id);
     this.chats.delete(id);
     await fs.rm(path.join(this.chatsDir, id + '.json'), { force: true });
+    const names = gone ? imageNames(gone) : [];
+    if (!names.length) return;
+    // Картинки чата удаляем вместе с ним, если их нет в других чатах
+    const used = new Set([...this.chats.values()].flatMap(imageNames));
+    for (const n of names) if (!used.has(n)) await fs.rm(path.join(this.imagesDir, n), { force: true });
   }
 
   async deleteAllChats() {

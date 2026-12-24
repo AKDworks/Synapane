@@ -70,7 +70,7 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       className="icon-btn small"
-      aria-label="Копировать"
+      aria-label="Копировать" data-tip=""
       onClick={async () => {
         await copyText(text);
         setDone(true);
@@ -170,7 +170,7 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
               <TimeAgo t={m.createdAt} />
               {m.content && <CopyButton text={m.content} />}
               {!busy && (
-                <button className="icon-btn small" aria-label="Изменить" onClick={() => setEditing(true)}>
+                <button className="icon-btn small" aria-label="Изменить" data-tip="" onClick={() => setEditing(true)}>
                   <I.Rename size={16} />
                 </button>
               )}
@@ -239,7 +239,7 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
           {/* Действия — одинаковые тихие значки */}
           <CopyButton text={m.content} />
           {isLast && !busy && (
-            <button className="icon-btn small" aria-label="Повторить ответ" onClick={onRegenerate}>
+            <button className="icon-btn small" aria-label="Повторить ответ" data-tip="" onClick={onRegenerate}>
               <I.Retry size={16} />
             </button>
           )}
@@ -247,7 +247,7 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
             <span className="msg-versions">
               <button
                 className="icon-btn small"
-                aria-label="Предыдущий вариант"
+                aria-label="Предыдущий вариант" data-tip=""
                 disabled={busy || (m.versionIdx ?? 0) === 0}
                 onClick={() => onVersion((m.versionIdx ?? 0) - 1)}
               >
@@ -258,7 +258,7 @@ export const Message = memo(function Message({ message: m, live, onOpenImage, is
               </span>
               <button
                 className="icon-btn small"
-                aria-label="Следующий вариант"
+                aria-label="Следующий вариант" data-tip=""
                 disabled={busy || (m.versionIdx ?? 0) === m.versions.length}
                 onClick={() => onVersion((m.versionIdx ?? 0) + 1)}
               >

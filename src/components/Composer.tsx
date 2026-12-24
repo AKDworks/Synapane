@@ -284,7 +284,7 @@ export function VoiceMic({
       <button
         ref={btnRef}
         className={'icon-btn ctl-btn mic' + (state === 'rec' ? ' rec' : '')}
-        aria-label={state === 'rec' ? 'Закончить запись' : 'Голосовой ввод'}
+        aria-label={state === 'rec' ? 'Закончить запись' : 'Голосовой ввод'} data-tip=""
         onClick={() => (model ? onToggle() : setSetup((o) => !o))}
       >
         {state === 'busy' ? <span className="spinner" /> : <I.Mic size={18} />}
@@ -542,6 +542,7 @@ function ContextMeter({ parts, size, onCompact }: { parts: ContextPart[]; size: 
       role="button"
       aria-expanded={open}
       aria-label={`Контекст занят на ${Math.round(pct * 100)} %`}
+      data-tip={`Контекст: ${fmtK(used)} / ${fmtK(size)} (${Math.round(pct * 100)}%)`}
       onClick={(e) => !(e.target as HTMLElement).closest('.context-pop') && setOpen((o) => !o)}
       onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), setOpen((o) => !o))}
     >
@@ -897,7 +898,7 @@ export function Composer(p: Props) {
             <button
               ref={plusBtnRef}
               className={'icon-btn' + (plusOpen ? ' pressed' : '')}
-              aria-label="Добавить"
+              aria-label="Добавить" data-tip=""
               onClick={() => setPlusOpen((o) => !o)}
             >
               <I.Plus size={18} className="plus-icon" />
@@ -1005,6 +1006,7 @@ export function Composer(p: Props) {
           className="memory-btn"
           role="switch"
           aria-label="Память"
+          data-tip={p.memoryOn ? 'Память о вас: включена' : 'Память о вас: выключена'}
           aria-checked={p.memoryOn}
           disabled={p.streaming}
           onClick={() => p.onMemoryChange(!p.memoryOn)}

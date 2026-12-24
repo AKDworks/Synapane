@@ -2576,7 +2576,7 @@ mark {
   grid-template-columns: 210px minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   width: min(860px, calc(100vw - 48px));
-  height: min(620px, calc(100vh - 48px));
+  height: min(890px, calc(100vh - 48px));
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: var(--radius-xl);
@@ -2652,6 +2652,20 @@ mark {
   color: var(--text-secondary);
   text-align: left;
   transition: background var(--dur-fast), color var(--dur-fast);
+}
+/* Тонкая линия между группами разделов */
+.set-nav-item.first {
+  position: relative;
+  margin-top: 23px;
+}
+.set-nav-item.first::before {
+  content: '';
+  position: absolute;
+  top: -13px;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: var(--border);
 }
 .set-nav-item svg {
   color: var(--text-muted);
@@ -5350,5 +5364,31 @@ img.logo-round {
 @media (prefers-reduced-motion: reduce) {
   .tool-image img {
     animation: none;
+  }
+}
+
+/* ---------- Подсказка при наведении на кнопку-значок ---------- */
+.tooltip {
+  position: fixed;
+  z-index: 300;
+  max-width: 320px;
+  padding: 4px 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-small);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  animation: tooltip-in var(--dur-fast) var(--ease);
+}
+@keyframes tooltip-in {
+  from {
+    opacity: 0;
   }
 }

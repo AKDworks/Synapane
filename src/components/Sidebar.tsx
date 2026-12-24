@@ -84,7 +84,7 @@ function UpdateButton({ onFound, onNotice }: { onFound: () => void; onNotice: (t
   return (
     <button
       className={'icon-btn update-btn' + (busy ? ' busy' : '') + (found ? ' found' : '')}
-      aria-label={found ? 'Обновить Synapane' : 'Проверить обновление'}
+      aria-label={found ? 'Обновить Synapane' : 'Проверить обновление'} data-tip=""
       disabled={u.phase === 'checking' || u.phase === 'restarting'}
       onClick={() => void click()}
     >
@@ -338,7 +338,7 @@ function ProjectGroup({
             </div>
           )}</Presence>
         </div>
-        <button className="icon-btn small project-head-btn" aria-label="Новый чат в проекте" onClick={onNew}>
+        <button className="icon-btn small project-head-btn" aria-label="Новый чат в проекте" data-tip="" onClick={onNew}>
           <I.Plus size={15} />
         </button>
       </div>
@@ -499,7 +499,7 @@ export function Sidebar(p: Props) {
       style={p.collapsed ? undefined : { width: p.width }}
     >
       <div className="sidebar-top">
-        <button className="icon-btn" aria-label={p.collapsed ? 'Развернуть панель' : 'Свернуть панель'} onClick={p.onToggle}>
+        <button className="icon-btn" aria-label={p.collapsed ? 'Развернуть панель' : 'Свернуть панель'} data-tip="" onClick={p.onToggle}>
           <I.Sidebar size={18} />
         </button>
         <div className="brand">
@@ -542,7 +542,7 @@ export function Sidebar(p: Props) {
               <I.Chevron size={13} />
             </button>
             <div className="section-head-add" ref={addRef}>
-              <button className="icon-btn small" aria-label="Новый проект" onClick={() => setAddMenu((m) => !m)}>
+              <button className="icon-btn small" aria-label="Новый проект" data-tip="" onClick={() => setAddMenu((m) => !m)}>
                 <I.Plus size={15} />
               </button>
               <Presence when={addMenu}>{() => (
@@ -602,10 +602,10 @@ export function Sidebar(p: Props) {
       {selected.length > 0 && !p.collapsed && (
         <div className="chat-picked" role="status">
           <span>Выбрано: {selected.length}</span>
-          <button className="icon-btn small chat-picked-delete" aria-label="Удалить выбранные чаты" onClick={() => p.onDeleteMany(selected)}>
+          <button className="icon-btn small chat-picked-delete" aria-label="Удалить выбранные чаты" data-tip="" onClick={() => p.onDeleteMany(selected)}>
             <I.Delete size={16} />
           </button>
-          <button className="icon-btn small" aria-label="Снять выбор" onClick={() => setPicked([])}>
+          <button className="icon-btn small" aria-label="Снять выбор" data-tip="" onClick={() => setPicked([])}>
             <I.Close size={16} />
           </button>
         </div>

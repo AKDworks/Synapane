@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { quantOf } from '../api/logic';
 import * as I from '../icons';
 import { api, type ArtifactSummary, type ChatSummary, type ImageModel, type SearchResult, type SetupInfo, type VoiceModel } from '../api';
@@ -7,7 +8,7 @@ import { ModelLogo, familyOf } from './ModelLogo';
 import { LANG_LABEL } from '../artifacts';
 import { ArtifactFrame } from './Artifact';
 import { listTime } from '../utils';
-import { useSlidingThumb } from './Overlays';
+import { ConfirmModal, useSlidingThumb } from './Overlays';
 
 // ---------- Поиск по чатам (Ctrl+K) ----------
 
@@ -200,9 +201,9 @@ export function ModelsPage({
   onTab: (t: ModelsTab) => void;
   onSwitched: () => void;
   voiceModel: string | null;
-  onVoiceModel: (id: string) => void;
+  onVoiceModel: (id: string | null) => void;
   imageModel: string | null;
-  onImageModel: (id: string) => void;
+  onImageModel: (id: string | null) => void;
 }) {
   // Подложка переключателя плавно едет к выбранной вкладке, как в настройках
   const tabsRef = useSlidingThumb<HTMLDivElement>(tab);
@@ -238,8 +239,45 @@ export function ModelsPage({
   );
 }
 
+/** Корзина у скачанной модели: спрашивает и стирает её с диска. */
+function DeleteModel({ m, onDeleted, onError }: { m: { id: string; name: string; diskMb?: number }; onDeleted: () => void; onError: (text: string) => void }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const mb = m.diskMb ?? 0;
+  const remove = async () => {
+    setAsking(false);
+    setBusy(true);
+    onError('');
+    try {
+      await api.deleteModel(m.id);
+      onDeleted();
+    } catch (e) {
+      onError((e as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button className="icon-btn small" aria-label={`Удалить ${m.name}`} data-tip="Удалить модель" disabled={busy} onClick={() => setAsking(true)}>
+        {busy ? <span className="spinner" /> : <I.Delete size={16} />}
+      </button>
+      {asking &&
+        createPortal(
+          <ConfirmModal
+            title={`Удалить ${m.name}?`}
+            text={`Освободится ${mb < 1024 ? `${mb} МБ` : `${gb(mb)} ГБ`}. Модель можно будет скачать снова.`}
+            confirmLabel="Удалить"
+            onConfirm={() => void remove()}
+            onClose={() => setAsking(false)}
+          />,
+          document.body,
+        )}
+    </>
+  );
+}
+
 /** Модели для картинок: скачать (вместе с первой — и движок), выбрать, показать в Проводнике. */
-function ImageModels({ current, onPick }: { current: string | null; onPick: (id: string) => void }) {
+function ImageModels({ current, onPick }: { current: string | null; onPick: (id: string | null) => void }) {
   const [list, setList] = useState<ImageModel[] | null>(null);
   const [error, setError] = useState('');
   const load = () => api.getImageModels().then(setList, (e) => setError((e as Error).message));
@@ -306,16 +344,25 @@ function ImageModels({ current, onPick }: { current: string | null; onPick: (id:
                         Докачать правку, {gb(v.editMissingMb)} ГБ
                       </button>
                     )}
-                    <button className="icon-btn small setup-hf" aria-label="Страница модели на Hugging Face" onClick={() => window.open(v.link, '_blank', 'noopener')}>
+                    <button className="icon-btn small setup-hf" aria-label="Страница модели на Hugging Face" data-tip="" onClick={() => window.open(v.link, '_blank', 'noopener')}>
                       <ModelLogo family="huggingface" size={18} />
                     </button>
                     <button
                       className="icon-btn small"
-                      aria-label="Показать в Проводнике"
+                      aria-label="Показать в Проводнике" data-tip=""
                       onClick={() => api.revealModel(v.path!).catch((e) => setError((e as Error).message))}
                     >
                       <I.Folder size={16} />
                     </button>
+                    <DeleteModel
+                      m={v}
+                      onError={setError}
+                      onDeleted={() => {
+                        // Удалили рабочую — включаем другую скачанную
+                        if (v.id === current) onPick(have.find((x) => x.id !== v.id)?.id ?? null);
+                        void load();
+                      }}
+                    />
                     {v.id === current ? (
                       <span className="models-current">
                         <I.Check size={14} />
@@ -347,7 +394,7 @@ function ImageModels({ current, onPick }: { current: string | null; onPick: (id:
 }
 
 /** Модели для голосового ввода: скачать, выбрать, показать в Проводнике. Работают на процессоре. */
-function VoiceModels({ current, onPick }: { current: string | null; onPick: (id: string) => void }) {
+function VoiceModels({ current, onPick }: { current: string | null; onPick: (id: string | null) => void }) {
   const [list, setList] = useState<VoiceModel[] | null>(null);
   const [error, setError] = useState('');
   const load = () => api.getVoiceModels().then(setList, (e) => setError((e as Error).message));
@@ -394,16 +441,25 @@ function VoiceModels({ current, onPick }: { current: string | null; onPick: (id:
                         <VoiceDesc v={v} />
                       </span>
                     </span>
-                    <button className="icon-btn small setup-hf" aria-label="Страница модели на Hugging Face" onClick={() => window.open(v.link, '_blank', 'noopener')}>
+                    <button className="icon-btn small setup-hf" aria-label="Страница модели на Hugging Face" data-tip="" onClick={() => window.open(v.link, '_blank', 'noopener')}>
                       <ModelLogo family="huggingface" size={18} />
                     </button>
                     <button
                       className="icon-btn small"
-                      aria-label="Показать в Проводнике"
+                      aria-label="Показать в Проводнике" data-tip=""
                       onClick={() => api.revealModel(v.path!).catch((e) => setError((e as Error).message))}
                     >
                       <I.Folder size={16} />
                     </button>
+                    <DeleteModel
+                      m={v}
+                      onError={setError}
+                      onDeleted={() => {
+                        // Удалили рабочую — включаем другую скачанную
+                        if (v.id === current) onPick(have.find((x) => x.id !== v.id)?.id ?? null);
+                        void load();
+                      }}
+                    />
                     {v.id === current ? (
                       <span className="models-current">
                         <I.Check size={14} />
@@ -526,6 +582,8 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
             {info.models.length === 0 && <p className="models-empty">Пока ни одной — скачайте модель ниже или добавьте свой файл.</p>}
             {info.models.map((m) => {
               const current = m.path.toLowerCase() === info.model?.toLowerCase();
+              // Удаляем только то, что скачал Synapane: чужие файлы могут быть нужны другим программам
+              const saved = info.catalog.find((c) => c.path?.toLowerCase() === m.path.toLowerCase());
               return (
                 <div key={m.path} className={'setup-dl' + (current ? ' current' : '')}>
                   <span className="setup-choice-icon">
@@ -543,11 +601,21 @@ function ChatModels({ onSwitched }: { onSwitched: () => void }) {
                   </span>
                   <button
                     className="icon-btn small"
-                    aria-label="Показать в Проводнике"
+                    aria-label="Показать в Проводнике" data-tip=""
                     onClick={() => api.revealModel(m.path).catch((e) => setError((e as Error).message))}
                   >
                     <I.Folder size={16} />
                   </button>
+                  {saved && !current && (
+                    <DeleteModel
+                      m={saved}
+                      onError={setError}
+                      onDeleted={() => {
+                        setInfo((i) => i && (modelsCache = { ...i, models: i.models.filter((x) => x.path !== m.path) }));
+                        void load();
+                      }}
+                    />
+                  )}
                   {current && m.lora && (
                     <button
                       className={'btn small models-lora' + (info.lora ? ' on' : '')}

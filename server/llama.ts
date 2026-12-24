@@ -391,6 +391,9 @@ export class Llama {
     // Ждём, пока старый процесс уйдёт и освободит порт и видеопамять
     if (ready && !asleep) await this.saveChat(scale);
     if (!asleep) await this.kill();
+    await this.falling;
+    // Разговор уснувшей модели сохранён под прежний размер памяти
+    if (asleep && scale !== this.scale) this.dropChat();
     this.scale = scale;
     this.notice = notice;
     this.status = { state: 'loading', progress: 0, message: 'Перезапускаю модель…' };
@@ -448,7 +451,11 @@ export class Llama {
 
   private dropChat() {
     this.kept = false;
-    fs.rmSync(this.keepFile, { force: true });
+    try {
+      fs.rmSync(this.keepFile, { force: true });
+    } catch {
+      // файл ещё занят — его перезапишет следующее сохранение
+    }
   }
 
   /**
@@ -456,7 +463,9 @@ export class Llama {
    * запускаем заново с новыми. Не ждёт конца загрузки — окно следит через /api/status.
    */
   async reconfigure(cfg: LlamaConfig, modelName: string, scale: number) {
+    await this.falling;
     if (this.child) await this.kill();
+    this.dropChat();
     this.cfg = cfg;
     this.modelName = modelName;
     this.scale = scale;
@@ -507,11 +516,34 @@ export class Llama {
     };
   }
 
+  /** Модель засыпает: сохраняет разговор и освобождает видеокарту. Пробуждение ждёт, пока закончит. */
+  private falling: Promise<void> | null = null;
+
+  /**
+   * Сон: моделью давно не пользовались — выгружаем её сами. Прочитанный разговор остаётся в файле,
+   * чтобы после пробуждения не читать его заново. false — усыплять нечего.
+   */
+  async sleep(): Promise<boolean> {
+    if (this.status.state !== 'ready' || this.status.asleep || !this.spawned) return false;
+    // Сразу «спит»: сообщение, которое придёт сейчас, не попадёт в уходящую модель, а разбудит её
+    this.status = { ...this.status, asleep: true };
+    this.falling = (async () => {
+      await this.saveChat(this.scale);
+      await this.kill();
+    })().finally(() => (this.falling = null));
+    await this.falling;
+    return true;
+  }
+
   /** Загрузить выгруженную модель снова. Повторные вызовы ждут ту же загрузку. */
   wake(): Promise<void> {
     if (this.status.state !== 'ready' || !this.status.asleep) return this.waking ?? Promise.resolve();
     this.status = { state: 'loading', progress: 0, message: 'Загружаю модель в видеокарту…' };
-    this.waking = this.start().finally(() => (this.waking = null));
+    this.waking = (async () => {
+      await this.falling;
+      await this.start();
+      this.dropChat();
+    })().finally(() => (this.waking = null));
     return this.waking;
   }
 
@@ -520,5 +552,6 @@ export class Llama {
     this.stopping = true;
     this.child?.kill();
     this.child = null;
+    if (this.kept) this.dropChat();
   }
 }

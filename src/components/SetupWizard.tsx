@@ -192,7 +192,7 @@ export function DownloadRow({
         {job?.state === 'error' && <span className="setup-fit slow">{job.error}</span>}
       </span>
       {link && (
-        <button className="icon-btn small setup-hf" aria-label="Другие версии на Hugging Face" onClick={() => window.open(link, '_blank', 'noopener')}>
+        <button className="icon-btn small setup-hf" aria-label="Другие версии на Hugging Face" data-tip="" onClick={() => window.open(link, '_blank', 'noopener')}>
           <ModelLogo family="huggingface" size={18} />
         </button>
       )}
@@ -200,7 +200,7 @@ export function DownloadRow({
         {running ? 'Стоп' : started ? 'Продолжить' : 'Скачать'}
       </button>
       {started && onCancel && (
-        <button className="icon-btn small" aria-label="Отменить загрузку" onClick={onCancel}>
+        <button className="icon-btn small" aria-label="Отменить загрузку" data-tip="" onClick={onCancel}>
           <I.Close size={16} />
         </button>
       )}

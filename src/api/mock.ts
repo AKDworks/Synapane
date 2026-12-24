@@ -134,9 +134,11 @@ function mockDownload(id: string) {
       window.clearInterval(t);
       job.state = 'done';
       job.path = id === 'server' ? 'C:\\Synapane\\data\\llama.cpp\\llama-server.exe' : `C:\\Synapane\\data\\models\\${id}\\${id}.gguf`;
+      const item = voice ?? image ?? MOCK_CATALOG.find((x) => x.id === id);
+      if (item) item.diskMb = totalMb;
       if (voice) voice.path = `C:\\Synapane\\data\\voice\\${id}`;
       if (image) image.path = `C:\\Synapane\\data\\images\\models\\diffusion_models\\${id}.gguf`;
-      else if (id !== 'server') {
+      else if (!voice && id !== 'server') {
         const c = MOCK_CATALOG.find((x) => x.id === id)!;
         c.path = job.path;
         MOCK_MODELS.push({ path: job.path, name: c.name, sizeMb: c.sizeMb });
@@ -628,6 +630,14 @@ export const mockApi: SynapaneApi = {
     mockLora = on ? MOCK_MODELS.find((m) => m.path === mockCurrent)?.lora ?? null : null;
     startedAt = Date.now();
   },
+  async deleteModel(id) {
+    await delay(400);
+    mockJobs.delete(id);
+    const m = [...MOCK_VOICE, ...MOCK_IMAGE, ...MOCK_CATALOG].find((x) => x.id === id);
+    const at = MOCK_MODELS.findIndex((x) => x.path === m?.path);
+    if (at >= 0) MOCK_MODELS.splice(at, 1);
+    delete m?.path;
+  },
   async revealModel(model) {
     console.info('Показать в Проводнике:', model);
   },
@@ -789,6 +799,7 @@ export const mockApi: SynapaneApi = {
     const c = chats.get(id);
     return c ? structuredClone(c) : null;
   },
+  keepImage: async (dataUrl) => dataUrl,
   async saveChat(chat) {
     chats.set(chat.id, structuredClone(chat));
   },
@@ -870,6 +881,7 @@ export const mockApi: SynapaneApi = {
     if (!mockFolders.includes(dir)) mockFolders = [dir, ...mockFolders];
     return dir;
   },
+  async setOpenFolder() {},
   async undoTurn(turn) {
     const list = mockUndo.get(turn) ?? [];
     for (const e of [...list].reverse()) {

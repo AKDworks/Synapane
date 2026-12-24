@@ -269,7 +269,7 @@ export function DocPreviewView({
                 Показ
               </button>
             )}
-            <button className="icon-btn small" aria-label="Показать в папке" onClick={() => onOpenFile(true)}>
+            <button className="icon-btn small" aria-label="Показать в папке" data-tip="" onClick={() => onOpenFile(true)}>
               <I.Folder size={15} />
             </button>
           </>

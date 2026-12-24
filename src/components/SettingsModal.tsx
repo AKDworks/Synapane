@@ -7,15 +7,19 @@ import { askNotify, notifyBlocked, setNotify } from '../notify';
 import { version } from '../../package.json';
 import { checkForUpdate, installUpdate, useUpdate } from '../update';
 
-export type SettingsTab = 'general' | 'look' | 'model' | 'voice' | 'data' | 'about';
+export type SettingsTab = 'profile' | 'general' | 'look' | 'answers' | 'model' | 'voice' | 'chats' | 'keys' | 'about';
 type Tab = SettingsTab;
 
-const TABS: { id: Tab; label: string; icon: ReactNode }[] = [
-  { id: 'general', label: 'Общие', icon: <I.User size={17} /> },
+/** Три группы: вы и вид, модель, остальное (first — перед разделом линия). */
+const TABS: { id: Tab; label: string; icon: ReactNode; first?: boolean }[] = [
+  { id: 'profile', label: 'Профиль', icon: <I.User size={17} /> },
+  { id: 'general', label: 'Общие', icon: <I.Settings size={17} /> },
   { id: 'look', label: 'Внешний вид', icon: <I.Palette size={17} /> },
+  { id: 'answers', label: 'Ответы', icon: <I.Sliders size={17} />, first: true },
   { id: 'model', label: 'Модель', icon: <I.Cpu size={17} /> },
   { id: 'voice', label: 'Голос', icon: <I.Mic size={17} /> },
-  { id: 'data', label: 'Данные', icon: <I.Database size={17} /> },
+  { id: 'chats', label: 'Чаты', icon: <I.Chat size={17} />, first: true },
+  { id: 'keys', label: 'Горячие клавиши', icon: <I.Keyboard size={17} /> },
   { id: 'about', label: 'О программе', icon: <I.Info size={17} /> },
 ];
 
@@ -155,7 +159,7 @@ function UpdateRow() {
 // ---------- Окно ----------
 
 export function SettingsModal({
-  initialTab = 'general',
+  initialTab = 'profile',
   settings,
   chatCount,
   baseContextSize,
@@ -216,7 +220,10 @@ export function SettingsModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  useEffect(() => setConfirmWipe(false), [tab]);
+  useEffect(() => {
+    setConfirmWipe(false);
+    setConfirmForget(false);
+  }, [tab]);
   // Поиск ничего не нашёл — так и пишем
   useLayoutEffect(() => setNothing(!!query && !bodyRef.current?.querySelector('.set-row')), [query]);
 
@@ -254,7 +261,7 @@ export function SettingsModal({
           {TABS.map((t) => (
             <button
               key={t.id}
-              className={'set-nav-item' + (tab === t.id && !query ? ' active' : '')}
+              className={'set-nav-item' + (tab === t.id && !query ? ' active' : '') + (t.first ? ' first' : '')}
               onClick={() => {
                 setTab(t.id);
                 setSearch('');
@@ -270,9 +277,9 @@ export function SettingsModal({
         <div className={'set-body' + (query ? ' searching' : '')} ref={bodyRef}>
           {nothing && <div className="set-nothing">Ничего не нашлось</div>}
 
-          {shown('general') && (
+          {shown('profile') && (
             <>
-              <Section title="Профиль">
+              <Section title="О вас">
                 <Row label="Как к вам обращаться" desc="Имя появится в приветствии на главной." stacked>
                   <input
                     className="text-input"
@@ -296,6 +303,35 @@ export function SettingsModal({
                   />
                 </Row>
               </Section>
+              <Section title="Память">
+                <Row label="Память о вас" desc="Модели сами запоминают важное из разговоров. Память общая для всех чатов.">
+                  {confirmForget ? (
+                    <div className="set-confirm">
+                      <button className="btn" onClick={() => setConfirmForget(false)}>
+                        Отмена
+                      </button>
+                      <button
+                        className="btn danger"
+                        onClick={() => {
+                          onClearMemory();
+                          setConfirmForget(false);
+                        }}
+                      >
+                        Очистить
+                      </button>
+                    </div>
+                  ) : (
+                    <button className="btn danger-outline" onClick={() => setConfirmForget(true)} disabled={!hasMemory}>
+                      <I.Delete size={14} /> Очистить
+                    </button>
+                  )}
+                </Row>
+              </Section>
+            </>
+          )}
+
+          {shown('general') && (
+            <>
               <Section title="Поле ввода">
                 <Row
                   label="Отправка сообщения"
@@ -404,7 +440,7 @@ export function SettingsModal({
             </>
           )}
 
-          {shown('model') && (
+          {shown('answers') && (
             <>
               <Section
                 title="Ответы"
@@ -463,6 +499,12 @@ export function SettingsModal({
                     onChange={(v) => set('chat', { maxTokens: v })}
                   />
                 </Row>
+                <Row
+                  label="Сжимать разговор само"
+                  desc="Когда память почти заполнена, модель кратко перескажет начало разговора и продолжит с этим пересказом. Сжать вручную можно в кружке памяти под полем ввода или командой /compact."
+                >
+                  <Toggle checked={s.chat.autoCompact} onChange={(v) => set('chat', { autoCompact: v })} />
+                </Row>
               </Section>
               <Section title="Рабочая папка">
                 <Row label="Разрешения" desc={MODE_DESC[s.agent.mode]}>
@@ -473,6 +515,11 @@ export function SettingsModal({
                   />
                 </Row>
               </Section>
+            </>
+          )}
+
+          {shown('model') && (
+            <>
               <Section title="Запуск модели">
                 <Row label="Модель и llama-server" desc="Сменить модель, программу запуска или размер памяти.">
                   <button className="btn" onClick={onRunSetup}>
@@ -503,11 +550,22 @@ export function SettingsModal({
                 >
                   <Toggle checked={s.model.boost} onChange={(v) => set('model', { boost: v })} />
                 </Row>
+              </Section>
+              <Section title="Видеокарта">
                 <Row
-                  label="Сжимать разговор само"
-                  desc="Когда память почти заполнена, модель кратко перескажет начало разговора и продолжит с этим пересказом. Сжать вручную можно в кружке памяти под полем ввода или командой /compact."
+                  label="Сон модели"
+                  desc="Если долго ничего не писать, модель освободит видеокарту. С новым сообщением она загрузится снова."
                 >
-                  <Toggle checked={s.chat.autoCompact} onChange={(v) => set('chat', { autoCompact: v })} />
+                  <Segmented
+                    value={s.model.sleepMinutes}
+                    options={[
+                      { value: 15, label: '15 мин' },
+                      { value: 30, label: '30 мин' },
+                      { value: 60, label: '1 час' },
+                      { value: 0, label: 'Никогда' },
+                    ]}
+                    onChange={(v) => set('model', { sleepMinutes: v })}
+                  />
                 </Row>
                 <Row
                   label="Выгрузка модели"
@@ -537,32 +595,8 @@ export function SettingsModal({
             </Section>
           )}
 
-          {shown('data') && (
+          {shown('chats') && (
             <>
-              <Section title="Память">
-                <Row label="Память о вас" desc="Модели сами запоминают важное из разговоров. Память общая для всех чатов.">
-                  {confirmForget ? (
-                    <div className="set-confirm">
-                      <button className="btn" onClick={() => setConfirmForget(false)}>
-                        Отмена
-                      </button>
-                      <button
-                        className="btn danger"
-                        onClick={() => {
-                          onClearMemory();
-                          setConfirmForget(false);
-                        }}
-                      >
-                        Очистить
-                      </button>
-                    </div>
-                  ) : (
-                    <button className="btn danger-outline" onClick={() => setConfirmForget(true)} disabled={!hasMemory}>
-                      <I.Delete size={14} /> Очистить
-                    </button>
-                  )}
-                </Row>
-              </Section>
               <Section title="Чаты">
                 <Row label="Скачать все чаты" desc={`Один файл со всей перепиской (${chatCount} шт.).`}>
                   <button className="btn" onClick={onExport} disabled={chatCount === 0}>
@@ -595,14 +629,8 @@ export function SettingsModal({
             </>
           )}
 
-          {shown('about') && (
+          {shown('keys') && (
             <>
-              <Section title="Synapane">
-                <UpdateRow />
-                <Row label="Движок">
-                  <span className="set-value">llama.cpp</span>
-                </Row>
-              </Section>
               <Section title="Горячие клавиши">
                 <div className="set-facts">
                   {HOTKEYS.map(([k, d]) => (
@@ -612,6 +640,17 @@ export function SettingsModal({
                     </div>
                   ))}
                 </div>
+              </Section>
+            </>
+          )}
+
+          {shown('about') && (
+            <>
+              <Section title="Synapane">
+                <UpdateRow />
+                <Row label="Движок">
+                  <span className="set-value">llama.cpp</span>
+                </Row>
               </Section>
             </>
           )}

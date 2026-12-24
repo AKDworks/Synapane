@@ -5,9 +5,12 @@
  *  - обычная команда: ждём окончания (не дольше timeout), вывод — модели;
  *  - background: true — для того, что не заканчивается само (npm run dev): процесс живёт дальше,
  *    модели — вывод первых секунд и адрес вроде http://localhost:5173;
- *  - «стоп» в окне и выключение Synapane останавливают команду вместе со всеми её процессами.
+ *  - «стоп» в окне и выключение Synapane останавливают команду вместе со всеми её процессами;
+ *  - проект удалили или закрыли, освободив видеокарту, — его команды тоже останавливаем: пока процесс
+ *    работает в папке, Windows не даёт её удалить.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import path from 'node:path';
 
 const WIN = process.platform === 'win32';
 const MAX_OUT = 12_000;
@@ -44,14 +47,86 @@ function clip(s: string): string {
 const URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{2,5}[^\s'")\]]*/;
 const findUrl = (s: string) => s.match(URL_RE)?.[0].replace('0.0.0.0', 'localhost').replace(/[.,;]+$/, '');
 
-/** Остановить процесс вместе с детьми (npm запускает node, тот — ещё процессы). */
-export function killTree(proc: ChildProcess) {
-  if (!proc.pid || proc.exitCode !== null) return;
-  if (WIN) spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-  else proc.kill('SIGTERM');
+/** Остановить процесс вместе с детьми (npm запускает node, тот — ещё процессы). Ждать не обязательно. */
+export function killTree(proc: ChildProcess): Promise<void> {
+  if (!proc.pid || proc.exitCode !== null) return Promise.resolve();
+  if (!WIN) {
+    proc.kill('SIGTERM');
+    return Promise.resolve();
+  }
+  const pid = String(proc.pid);
+  return new Promise((resolve) => execFile('taskkill', ['/PID', pid, '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => resolve()));
 }
 
-function startShell(command: string, cwd: string): ChildProcess {
+/** Оболочки, которые запускал агент: по ним находим программы, оставшиеся после команды (Start-Process). */
+interface Shell {
+  pid: number;
+  root: string;
+  started: number;
+  ended?: number;
+}
+let shells: Shell[] = [];
+const sameRoot = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+interface Proc {
+  pid: number;
+  parent: number;
+  created: number;
+  name: string;
+  exe: string;
+}
+function listProcesses(): Promise<Proc[]> {
+  const script =
+    '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Where-Object CreationDate | ForEach-Object { ' +
+    "'{0}|{1}|{2}|{3}|{4}' -f $_.ProcessId, $_.ParentProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds(), $_.Name, $_.ExecutablePath }";
+  return new Promise((resolve) =>
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, encoding: 'utf8', timeout: 10_000, maxBuffer: 4 << 20 }, (_e, out) =>
+      resolve(
+        (out ?? '').split(/\r?\n/).filter(Boolean).map((l) => {
+          const [pid, parent, created, name, ...exe] = l.split('|');
+          return { pid: Number(pid), parent: Number(parent), created: Number(created), name, exe: exe.join('|') };
+        }),
+      ),
+    ),
+  );
+}
+
+/** Что можно останавливать: серверы и среды выполнения. Браузер, редактор и другие программы человека не трогаем. */
+const RUNTIME = /^(node|bun|deno|esbuild|python[\d.]*|pythonw|py|php|ruby|java|javaw|dotnet|go|cmd|powershell|pwsh|conhost)\.exe$/i;
+
+/** Остановить то, что осталось работать после закончившихся команд. */
+async function stopLeftovers(mine: Shell[]) {
+  if (!WIN || !mine.length) return;
+  const all = await listProcesses();
+  const seen = new Set<number>([process.pid]);
+  const stop = (parent: number, from: number, to: number, root: string) => {
+    for (const p of all) {
+      // Номера процессов Windows выдаёт повторно — сверяем ещё и время запуска
+      if (p.parent !== parent || seen.has(p.pid) || p.created < from || p.created > to) continue;
+      if (!RUNTIME.test(p.name) && !p.exe.toLowerCase().startsWith(path.resolve(root).toLowerCase() + path.sep)) continue;
+      seen.add(p.pid);
+      stop(p.pid, p.created, Infinity, root);
+      try {
+        process.kill(p.pid, 'SIGKILL');
+      } catch {
+        // уже закончился сам
+      }
+    }
+  };
+  for (const s of mine) stop(s.pid, s.started - 1000, s.ended! + 1000, s.root);
+}
+
+function startShell(root: string, command: string, cwd: string): ChildProcess {
+  const proc = spawnShell(command, cwd);
+  if (proc.pid) {
+    const s: Shell = { pid: proc.pid, root, started: Date.now() };
+    shells.push(s);
+    proc.on('exit', () => (s.ended = Date.now()));
+  }
+  return proc;
+}
+
+function spawnShell(command: string, cwd: string): ChildProcess {
   if (!WIN) return spawn('sh', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
   // UTF-8 на выходе (иначе русские буквы ломаются), без полосок прогресса; код выхода программы — наружу
   const script =
@@ -116,7 +191,7 @@ export function runCommand(
       output: `Уже запущено ${MAX_BG} фоновых команд. Останови ненужные (stop_command).`,
     });
   return new Promise((resolve) => {
-    const proc = startShell(command, cwd);
+    const proc = startShell(root, command, cwd);
     let out = '';
     let done = false;
     const take = (b: Buffer) => {
@@ -229,8 +304,35 @@ function listIds(root: string): string {
   return ids.length ? ids.join(', ') : 'ничего';
 }
 
+/** Остановить всё, что агент запустил в подходящих папках. Возвращает, сколько фоновых команд остановлено. */
+async function stopWhere(match: (root: string) => boolean): Promise<number> {
+  const bgs = [...background.values()].filter((b) => match(b.root));
+  for (const b of bgs) background.delete(b.id);
+  await Promise.all(bgs.map((b) => killTree(b.proc)));
+  // Ещё идущие команды не трогаем: их останавливает «стоп»
+  const mine = shells.filter((s) => s.ended && match(s.root));
+  shells = shells.filter((s) => !mine.includes(s));
+  await stopLeftovers(mine);
+  return bgs.length;
+}
+
+/** Папку закрыли: останавливаем её команды, чтобы Windows дала её удалить. */
+export const stopFolderCommands = (root: string) => stopWhere((r) => sameRoot(r, root));
+/** Останавливаем команды всех папок, кроме открытой сейчас. */
+export const stopOtherCommands = (open: string | null) => stopWhere((r) => !open || !sameRoot(r, open));
 /** Выключение Synapane: останавливаем всё, что запускал агент. */
-export function stopAllCommands() {
-  for (const b of background.values()) killTree(b.proc);
+export const stopAllCommands = () => stopWhere(() => true);
+
+/** То же, когда ждать уже нельзя (процесс Synapane завершается). */
+export function stopAllCommandsNow() {
+  for (const b of background.values()) {
+    if (!b.proc.pid || b.proc.exitCode !== null) continue;
+    try {
+      if (WIN) execFileSync('taskkill', ['/PID', String(b.proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 3000 });
+      else b.proc.kill('SIGTERM');
+    } catch {
+      // уже закончился сам
+    }
+  }
   background.clear();
 }

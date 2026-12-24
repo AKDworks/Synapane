@@ -56,7 +56,9 @@ export const realApi: SynapaneApi = {
   },
 
   listChats: () => call('/api/chats'),
-  getChat: (id) => call(`/api/chats/${enc(id)}`),
+  getChat: (id, full) => call(`/api/chats/${enc(id)}${full ? '?full' : ''}`),
+  keepImage: async (image) =>
+    (await call<{ url: string }>('/api/chat-images', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ image }) })).url,
   saveChat: (chat) => put(`/api/chats/${enc(chat.id)}`, chat),
   deleteChat: (id) => del(`/api/chats/${enc(id)}`),
   deleteAllChats: () => del('/api/chats'),
@@ -87,6 +89,8 @@ export const realApi: SynapaneApi = {
     return r.path;
   },
   listFolders: () => call('/api/folders'),
+  setOpenFolder: (folder) =>
+    call('/api/folders/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ folder }) }),
   getSetup: () => call<SetupInfo>('/api/setup'),
   pickSetupFile: (kind, start) =>
     call('/api/setup/pick', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind, start }) }),
@@ -117,6 +121,8 @@ export const realApi: SynapaneApi = {
         body: samples.slice().buffer,
       })
     ).text,
+  deleteModel: (id) =>
+    call('/api/model/delete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }),
   revealModel: (model) =>
     call('/api/model/reveal', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
   cancelDownload: (id) =>
@@ -157,7 +163,7 @@ export const realApi: SynapaneApi = {
   getSettings: async () => withDefaults(await call('/api/settings')),
   saveSettings: (s) => put('/api/settings', s),
 
-  keepAlive(onChange) {
+  keepAlive(onChange, onSleep) {
     // EventSource держит соединение открытым и сам переподключается, если помощник перезапустили.
     // Таймеры Edge в фоне притормаживает, а открытое соединение — нет.
     // standalone=1 — мы в окне установленного приложения: помощник запомнит, что установка настоящая
@@ -165,6 +171,7 @@ export const realApi: SynapaneApi = {
     const es = new EventSource(`/api/alive?standalone=${standalone}`);
     es.onopen = () => onChange(true);
     es.onerror = () => onChange(false);
+    es.addEventListener('sleep', onSleep);
     return () => es.close();
   },
 };

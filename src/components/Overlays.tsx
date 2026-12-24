@@ -47,7 +47,7 @@ function StartError({ status, onRetry }: { status: Extract<ModelStatus, { state:
         <div className="start-error-details">
           <button
             className="icon-btn small start-error-copy"
-            aria-label="Скопировать подробности"
+            aria-label="Скопировать подробности" data-tip=""
             onClick={async () => {
               await navigator.clipboard.writeText(details).catch(() => {});
               setCopied(true);

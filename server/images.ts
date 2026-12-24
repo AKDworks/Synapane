@@ -113,6 +113,7 @@ export function stopImages() {
 /** Картинки рисуются по одной: следующая ждёт, пока предыдущая закончит и движок выключится. */
 let queue: Promise<unknown> = Promise.resolve();
 let running = 0;
+export const isDrawing = () => running > 0;
 /** Дождаться, пока рисование закончится и движок отдаст память (перед загрузкой модели чата). */
 export function imagesIdle(): Promise<void> {
   return running ? queue.then(() => {}, () => {}) : Promise.resolve();

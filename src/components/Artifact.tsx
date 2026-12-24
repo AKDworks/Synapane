@@ -241,7 +241,7 @@ export function SidePanel({
             </div>
           ))}
           <div className="pane-add" ref={addRef}>
-            <button className={'icon-btn small' + (addOpen ? ' on' : '')} aria-label="Открыть результат" aria-expanded={addOpen} onClick={() => setAddOpen((o) => !o)}>
+            <button className={'icon-btn small' + (addOpen ? ' on' : '')} aria-label="Открыть результат" data-tip="" aria-expanded={addOpen} onClick={() => setAddOpen((o) => !o)}>
               <I.Plus size={15} />
             </button>
             <Presence when={addOpen}>
@@ -341,13 +341,13 @@ export function ArtifactView({
         address={address}
         left={
           <>
-            <button className="icon-btn small" aria-label="Предыдущая версия" disabled={!many || v <= 1} onClick={() => onSwitch(versions[v - 2].key)}>
+            <button className="icon-btn small" aria-label="Предыдущая версия" data-tip="" disabled={!many || v <= 1} onClick={() => onSwitch(versions[v - 2].key)}>
               <I.Back size={15} />
             </button>
-            <button className="icon-btn small" aria-label="Следующая версия" disabled={!many || v >= versions.length} onClick={() => onSwitch(versions[v].key)}>
+            <button className="icon-btn small" aria-label="Следующая версия" data-tip="" disabled={!many || v >= versions.length} onClick={() => onSwitch(versions[v].key)}>
               <I.Forward size={15} />
             </button>
-            <button className="icon-btn small" aria-label="Перезапустить" disabled={tab !== 'preview'} onClick={() => setReload((n) => n + 1)}>
+            <button className="icon-btn small" aria-label="Перезапустить" data-tip="" disabled={tab !== 'preview'} onClick={() => setReload((n) => n + 1)}>
               <I.Retry size={15} />
             </button>
           </>
@@ -364,7 +364,7 @@ export function ArtifactView({
             </div>
             <button
               className="icon-btn small"
-              aria-label="Копировать код"
+              aria-label="Копировать код" data-tip=""
               onClick={async () => {
                 await copyText(artifact.code);
                 setCopied(true);
@@ -373,7 +373,7 @@ export function ArtifactView({
             >
               {copied ? <I.Check size={15} /> : <I.Copy size={15} />}
             </button>
-            <button className="icon-btn small" aria-label="Скачать файл" disabled={!artifact.closed} onClick={() => downloadArtifact(artifact)}>
+            <button className="icon-btn small" aria-label="Скачать файл" data-tip="" disabled={!artifact.closed} onClick={() => downloadArtifact(artifact)}>
               <I.Download size={15} />
             </button>
           </>
@@ -406,12 +406,12 @@ export function SiteView({ url, title }: { url: string; title: string }) {
       <PaneBar
         address={absolute}
         left={
-          <button className="icon-btn small" aria-label="Обновить" onClick={() => setReload((n) => n + 1)}>
+          <button className="icon-btn small" aria-label="Обновить" data-tip="" onClick={() => setReload((n) => n + 1)}>
             <I.Retry size={15} />
           </button>
         }
         right={
-          <button className="icon-btn small" aria-label="Открыть в браузере" onClick={() => window.open(absolute, '_blank', 'noopener')}>
+          <button className="icon-btn small" aria-label="Открыть в браузере" data-tip="" onClick={() => window.open(absolute, '_blank', 'noopener')}>
             <I.External size={15} />
           </button>
         }

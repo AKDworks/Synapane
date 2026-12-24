@@ -53,6 +53,7 @@ import { InstallScreen } from './components/InstallScreen';
 import { SetupWizard } from './components/SetupWizard';
 import { ArtifactsPage, ModelsPage, SearchModal, type ModelsTab } from './components/Pages';
 import { ImagesPage, forgetImagesChat } from './components/Images';
+import { Tooltips } from './components/Tooltip';
 import { ArtifactContext, ArtifactView, SidePanel, SiteView, type OpenArtifactRef, type PaneTabInfo } from './components/Artifact';
 import { DocPreviewView, type DocView } from './components/DocPreview';
 import { ChatActions, type ChatResult } from './components/Activity';
@@ -179,7 +180,7 @@ export default function App() {
   const [attachments, setAttachments] = useState<Attachments>(NO_ATTACHMENTS);
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** С какого раздела открыть настройки (микрофон ведёт сразу в «Голос»). */
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile');
   const [searchOpen, setSearchOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   /** Чаты, которые просят удалить: один или несколько выбранных. */
@@ -397,6 +398,7 @@ export default function App() {
   const currentFolder = chat
     ? (chat.folder ?? (activeProject?.id === chat.projectId ? (activeProject?.folder ?? null) : null))
     : draftFolder;
+  useEffect(() => void api.setOpenFolder(currentFolder).catch(() => {}), [currentFolder]);
   // Память выключают у чата; новый чат проекта берёт это от последнего чата в нём
   const memoryOn = chat
     ? !chat.memoryOff
@@ -569,7 +571,7 @@ export default function App() {
         loadData();
       }
       was = ok;
-    });
+    }, poll);
     return () => {
       stop = true;
       window.clearTimeout(timer);
@@ -695,6 +697,8 @@ export default function App() {
       const s = await api.getStatus().catch(() => null);
       if (stopped) return;
       setWakePct(s?.state === 'loading' ? Math.round((s.progress ?? 0) * 100) : null);
+      // Модель проснулась сама (агент продолжил работу) — окно больше не считает её выгруженной
+      if (s?.state === 'ready' && !s.asleep) setStatus((old) => (old.state === 'ready' && old.asleep ? s : old));
     }, 800);
     return () => {
       stopped = true;
@@ -951,12 +955,18 @@ export default function App() {
 
     stickRef.current = true;
     show(asst);
-    // Не ждём сохранения: если помощник недоступен, ошибку покажет сам ответ ниже
-    api.saveChat(working).then(refreshChats, () => {});
-
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setLive({ id: asst.id, streaming: true, thinking: false });
+
+    // Новые картинки отдаём помощнику один раз, дальше чат носит только ссылки на них
+    if (working.messages.some((m) => m.images?.some((x) => x.startsWith('data:')))) {
+      const keep = (x: string) => (x.startsWith('data:') ? api.keepImage(x).catch(() => x) : x);
+      const messages = await Promise.all(working.messages.map(async (m) => (m.images ? { ...m, images: await Promise.all(m.images.map(keep)) } : m)));
+      working = { ...working, messages };
+    }
+    // Не ждём сохранения: если помощник недоступен, ошибку покажет сам ответ ниже
+    api.saveChat(working).then(refreshChats, () => {});
 
     let tokens = 0;
     let predicted = 0;
@@ -1113,55 +1123,13 @@ export default function App() {
         /** Вызовы инструментов приходят кусочками — собираем по номеру. */
         const calls: ToolRun[] = [];
         let roundPredicted = 0;
-        for await (const c of readChunks(stream)) {
-          const d = c.choices[0]?.delta;
-          const t = performance.now();
-          if (d?.reasoning_content) {
-            if (!reasoningStart) reasoningStart = t;
-            asst = { ...asst, reasoning: (asst.reasoning ?? '') + d.reasoning_content };
-            tokens++;
-          }
-          if (d?.content) {
-            if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: t - reasoningStart };
-            asst = { ...asst, content: asst.content + d.content };
-            if (!guardDone && !asst.steps?.length) {
-              const full = extractArtifacts(asst.content).find((x) => x.kind === 'full');
-              const same = full && looksLikeRewrite(guarded!, full.code, full.lang, full.closed);
-              if (same != null) guardDone = true;
-              if (same) {
-                rewriteAt = full.start;
-                break;
-              }
-            }
-            // Модель начала писать артефакт — сразу открываем панель
-            if (!autoOpened && !folder) {
-              const first = extractArtifacts(asst.content)[0];
-              if (first) {
-                autoOpened = true;
-                setOpenArtifact({ messageId: asst.id, start: first.start });
-              }
-            }
-            tokens++;
-          }
-          for (const tc of d?.tool_calls ?? []) {
-            if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: t - reasoningStart };
-            const cur = calls[tc.index] ?? { id: '', name: '', arguments: '', status: 'running' as const };
-            calls[tc.index] = {
-              ...cur,
-              id: tc.id || cur.id,
-              name: cur.name + (tc.function?.name ?? ''),
-              arguments: cur.arguments + (tc.function?.arguments ?? ''),
-            };
-            asst = { ...asst, draftCalls: calls.filter(Boolean) };
-            tokens++;
-          }
-          if (tokens === 1 && !firstTokenAt) firstTokenAt = t;
-          if (c.timings) {
-            timings = c.timings;
-            roundPredicted = c.timings.predicted_n;
-            lastUsed = (c.timings.cache_n ?? 0) + c.timings.prompt_n + c.timings.predicted_n;
-          }
-          const elapsed = (t - firstTokenAt) / 1000;
+        // Токены приходят чаще, чем нужно глазу, — перерисовываем не каждый, а раз в 40 мс
+        let paintTimer = 0;
+        let paintedAt = 0;
+        const paint = () => {
+          paintTimer = 0;
+          paintedAt = performance.now();
+          const elapsed = (paintedAt - firstTokenAt) / 1000;
           show(asst);
           setLive({
             id: asst.id,
@@ -1169,6 +1137,61 @@ export default function App() {
             thinking: !!asst.reasoning && !asst.content && !asst.draftCalls,
             liveTps: tokens > 3 && elapsed > 0 ? (tokens - 1) / elapsed : undefined,
           });
+        };
+        try {
+          for await (const c of readChunks(stream)) {
+            const d = c.choices[0]?.delta;
+            const t = performance.now();
+            if (d?.reasoning_content) {
+              if (!reasoningStart) reasoningStart = t;
+              asst = { ...asst, reasoning: (asst.reasoning ?? '') + d.reasoning_content };
+              tokens++;
+            }
+            if (d?.content) {
+              if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: t - reasoningStart };
+              asst = { ...asst, content: asst.content + d.content };
+              if (!guardDone && !asst.steps?.length) {
+                const full = extractArtifacts(asst.content).find((x) => x.kind === 'full');
+                const same = full && looksLikeRewrite(guarded!, full.code, full.lang, full.closed);
+                if (same != null) guardDone = true;
+                if (same) {
+                  rewriteAt = full.start;
+                  break;
+                }
+              }
+              // Модель начала писать артефакт — сразу открываем панель
+              if (!autoOpened && !folder) {
+                const first = extractArtifacts(asst.content)[0];
+                if (first) {
+                  autoOpened = true;
+                  setOpenArtifact({ messageId: asst.id, start: first.start });
+                }
+              }
+              tokens++;
+            }
+            for (const tc of d?.tool_calls ?? []) {
+              if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: t - reasoningStart };
+              const cur = calls[tc.index] ?? { id: '', name: '', arguments: '', status: 'running' as const };
+              calls[tc.index] = {
+                ...cur,
+                id: tc.id || cur.id,
+                name: cur.name + (tc.function?.name ?? ''),
+                arguments: cur.arguments + (tc.function?.arguments ?? ''),
+              };
+              asst = { ...asst, draftCalls: calls.filter(Boolean) };
+              tokens++;
+            }
+            if (tokens === 1 && !firstTokenAt) firstTokenAt = t;
+            if (c.timings) {
+              timings = c.timings;
+              roundPredicted = c.timings.predicted_n;
+              lastUsed = (c.timings.cache_n ?? 0) + c.timings.prompt_n + c.timings.predicted_n;
+            }
+            paintTimer ||= window.setTimeout(paint, Math.max(0, paintedAt + 40 - t));
+          }
+        } finally {
+          // Дальше ответ показывают шаги ниже — запоздалая перерисовка их бы перебила
+          window.clearTimeout(paintTimer);
         }
         ctrl.signal.removeEventListener('abort', relay);
         if (rewriteAt >= 0) {
@@ -1481,7 +1504,7 @@ export default function App() {
 
   /** Все чаты одним JSON-файлом. */
   const exportChats = async () => {
-    const all = (await Promise.all(chats.map((c) => api.getChat(c.id)))).filter(Boolean);
+    const all = (await Promise.all(chats.map((c) => api.getChat(c.id, true)))).filter(Boolean);
     const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), chats: all }, null, 2)], {
       type: 'application/json',
     });
@@ -2100,13 +2123,13 @@ export default function App() {
           onRunSetup={() => setSetupOpen(true)}
           onOpenVoiceModels={() => {
             setSettingsOpen(false);
-            setSettingsTab('general');
+            setSettingsTab('profile');
             setModelsTab('voice');
             setView('models');
           }}
           onClose={() => {
             setSettingsOpen(false);
-            setSettingsTab('general');
+            setSettingsTab('profile');
           }}
         />
       )}</Presence>
@@ -2177,6 +2200,7 @@ export default function App() {
       )}</Presence>
       <Presence when={lightbox}>{(lb) => <Lightbox src={lb.src} model={lb.model} onClose={() => setLightbox(null)} />}</Presence>
       <Presence when={dragging}>{() => <DropOverlay />}</Presence>
+      <Tooltips />
       <Presence when={toast}>{(text) => <Toast text={text} offset={collapsed ? 0 : sidebarWidth} />}</Presence>
       {!connected && !updating && (
         <div className="offline-banner" role="alert">

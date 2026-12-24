@@ -1,0 +1,95 @@
+/*
+ * Подсказка при наведении — только для кнопок, на которых один значок и непонятно, что он значит.
+ * Кнопке ставим data-tip="" (текст возьмётся из aria-label) или data-tip="свой текст".
+ * Кнопкам с подписью и общепонятным значкам (крестик, отправить, стоп) подсказка не нужна.
+ */
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+
+/** Подсказка ждёт, пока мышь остановится; переход на соседнюю кнопку — уже без ожидания. */
+const DELAY_MS = 400;
+const WARM_MS = 300;
+/** В свёрнутой боковой панели подписи пунктов спрятаны — там подсказка нужна каждому. */
+const TARGET = '[data-tip], .sidebar.collapsed .nav-item';
+const GAP = 7;
+/** Над кнопкой — почти вплотную: у значков и так есть поля. */
+const GAP_ABOVE = 2;
+const EDGE = 8;
+
+export function Tooltips() {
+  const [tip, setTip] = useState<{ el: HTMLElement; text: string } | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let over: HTMLElement | null = null;
+    let timer: number | undefined;
+    let shown = false;
+    let hiddenAt = -Infinity;
+    const hide = () => {
+      window.clearTimeout(timer);
+      if (shown) hiddenAt = performance.now();
+      shown = false;
+      setTip(null);
+    };
+    const show = (el: HTMLElement) => {
+      // Меню или окно этой кнопки уже открыто — подсказка его только закроет
+      const text = el.dataset.tip || el.getAttribute('aria-label') || el.querySelector('.nav-label')?.textContent;
+      if (!text || !el.isConnected || el.getAttribute('aria-expanded') === 'true' || el.classList.contains('pressed') || el.parentElement?.querySelector(':scope > .menu')) return;
+      shown = true;
+      setTip({ el, text });
+    };
+    const move = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
+      const el = (e.target as Element | null)?.closest?.<HTMLElement>(TARGET) ?? null;
+      if (el === over) return;
+      hide();
+      over = el;
+      if (!el) return;
+      if (performance.now() - hiddenAt < WARM_MS) show(el);
+      else timer = window.setTimeout(() => show(el), DELAY_MS);
+    };
+    const leave = () => {
+      over = null;
+      hide();
+    };
+    // Нажали, прокрутили, начали печатать — подсказка больше не нужна, пока мышь не вернётся на кнопку
+    document.addEventListener('pointerover', move);
+    document.documentElement.addEventListener('pointerleave', leave);
+    document.addEventListener('pointerdown', hide, true);
+    document.addEventListener('keydown', hide, true);
+    document.addEventListener('scroll', hide, true);
+    window.addEventListener('blur', leave);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('pointerover', move);
+      document.documentElement.removeEventListener('pointerleave', leave);
+      document.removeEventListener('pointerdown', hide, true);
+      document.removeEventListener('keydown', hide, true);
+      document.removeEventListener('scroll', hide, true);
+      window.removeEventListener('blur', leave);
+    };
+  }, []);
+
+  // Над кнопкой по центру; не помещается — под ней. У свёрнутой боковой панели — справа от значка
+  useLayoutEffect(() => {
+    const b = box.current;
+    if (!b || !tip) return;
+    const r = tip.el.getBoundingClientRect();
+    const w = b.offsetWidth;
+    const h = b.offsetHeight;
+    let x = r.left + r.width / 2 - w / 2;
+    let y = r.top - h - GAP_ABOVE;
+    if (tip.el.closest('.sidebar.collapsed')) {
+      x = r.right + GAP;
+      y = r.top + r.height / 2 - h / 2;
+    } else if (y < EDGE) y = r.bottom + GAP;
+    b.style.left = `${Math.round(Math.max(EDGE, Math.min(x, window.innerWidth - w - EDGE)))}px`;
+    b.style.top = `${Math.round(y)}px`;
+  }, [tip]);
+
+  return tip ? (
+    // Для чтения с экрана у кнопки уже есть aria-label
+    <div ref={box} className="tooltip" aria-hidden="true">
+      {tip.text}
+    </div>
+  ) : null;
+}

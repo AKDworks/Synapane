@@ -447,7 +447,7 @@ export function ImagesPage({
             if (f.length) void attach(f);
           }}
         />
-        <button className="icon-btn ctl-btn" aria-label="Добавить картинку для правки" onClick={() => file.current?.click()}>
+        <button className="icon-btn ctl-btn" aria-label="Добавить картинку для правки" data-tip="" onClick={() => file.current?.click()}>
           <I.ImageAdd size={18} />
         </button>
         {dictating ? <Waveform levels={dict.levels} active={dict.state === 'rec'} /> : <div className="composer-spacer" />}
@@ -597,17 +597,17 @@ export function ImagesPage({
                         <img src={api.imageUrl(img.id)} alt="" draggable={false} onError={() => setGone((g) => new Set(g).add(img.id))} />
                       </button>
                       {/* В углу: изменить, посмотреть целиком и скачать */}
-                      <button className="tile-eye third" aria-label="Изменить изображение" onClick={() => void editImage(img.id)}>
+                      <button className="tile-eye third" aria-label="Изменить изображение" data-tip="" onClick={() => void editImage(img.id)}>
                         <I.Rename size={15} />
                       </button>
                       <button
                         className="tile-eye second"
-                        aria-label="Посмотреть изображение"
+                        aria-label="Посмотреть изображение" data-tip=""
                         onClick={() => setViewing({ src: api.imageUrl(img.id), model: img.model })}
                       >
                         <I.Eye size={16} />
                       </button>
-                      <a className="tile-eye" aria-label="Скачать изображение" href={api.imageUrl(img.id)} download={`synapane-${img.id}.png`}>
+                      <a className="tile-eye" aria-label="Скачать изображение" data-tip="" href={api.imageUrl(img.id)} download={`synapane-${img.id}.png`}>
                         <I.Download size={15} />
                       </a>
                     </div>
@@ -712,14 +712,14 @@ export function ImagesPage({
                   </div>
                   {/* В углу при наведении: изменить, удалить и посмотреть целиком */}
                   {model && (
-                    <button className="tile-eye third" aria-label="Изменить изображение" onClick={() => editMine(g.id)}>
+                    <button className="tile-eye third" aria-label="Изменить изображение" data-tip="" onClick={() => editMine(g.id)}>
                       <I.Rename size={15} />
                     </button>
                   )}
-                  <button className="tile-eye second danger" aria-label="Удалить изображение" onClick={() => void remove(g.id)}>
+                  <button className="tile-eye second danger" aria-label="Удалить изображение" data-tip="" onClick={() => void remove(g.id)}>
                     <I.Delete size={15} />
                   </button>
-                  <button className="tile-eye" aria-label="Посмотреть изображение" onClick={() => setViewing({ src: api.imageUrl(g.id), model: g.model })}>
+                  <button className="tile-eye" aria-label="Посмотреть изображение" data-tip="" onClick={() => setViewing({ src: api.imageUrl(g.id), model: g.model })}>
                     <I.Eye size={16} />
                   </button>
                 </div>
