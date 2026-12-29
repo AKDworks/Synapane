@@ -96,7 +96,7 @@ export function startUpdate(port: number, dataDir: string, log: (...a: unknown[]
       throw new Error('В архиве не та версия. Попробуйте позже.');
 
     state = { state: 'working', step: 'install' };
-    if (sameLibraries(ROOT, next)) {
+    if (fs.existsSync(path.join(ROOT, 'node_modules', 'vite')) && sameLibraries(ROOT, next)) {
       // Библиотеки не менялись: для сборки берём нынешние
       await fsp.symlink(path.join(ROOT, 'node_modules'), path.join(next, 'node_modules'), 'junction');
     } else {

@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { MAX_EDIT_IMAGES, type ImageEdit, type GalleryImage, type ImageJob, type ImageShape } from '../src/api/types.ts';
 import { VRAM_SPARE, imageEngineExe, imageModel, imageModelsDir, imagesDir } from './download.ts';
-import { gpuMemory } from './gpu.ts';
+import { gpuMemory, gpuSummary } from './gpu.ts';
 
 const PORT = 39282;
 const URL = `http://127.0.0.1:${PORT}`;
@@ -128,7 +128,8 @@ async function plan(sizeMb: number, largestMb: number, spare: number): Promise<{
   const gpu = await gpuMemory();
   const freeRam = os.freemem() / 1048576;
   const gb = (mb: number) => (mb / 1024).toFixed(1).replace('.', ',');
-  const offload = !gpu || gpu.total - gpu.used < sizeMb + spare;
+  // Встроенная видеокарта живёт в оперативной памяти: модель целиком туда же — двойной расход
+  const offload = !gpu || !!gpuSummary()?.integrated || gpu.total - gpu.used < sizeMb + spare;
   // При подаче по частям вся модель лежит в оперативной памяти; без неё — только на время чтения файлов
   const needRam = (offload ? largestMb : 1500) + RAM_SPARE;
   if (freeRam < needRam)
@@ -200,7 +201,7 @@ export function startImage(modelId: string, prompt: string, shape: ImageShape, l
   const edit = wanted && checkEdit(wanted);
   const model = imageModel(modelId, !!edit);
   if (!model) throw new Error(edit ? 'Эта модель не умеет менять готовые картинки.' : 'Модель для картинок не скачана. Скачайте её на странице «Модели».');
-  if (!prompt.trim()) throw new Error('Пустое описание картинки.');
+  if (!prompt.trim()) throw new Error('Пустой промпт.');
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const job: ImageJob & { engineJob?: string; cancel?: boolean; started: number } = { id, state: 'running', stage: 'unloading', started: Date.now() };
   jobs.set(id, job);

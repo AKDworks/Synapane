@@ -1,19 +1,29 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import * as I from '../icons';
-import type { ModelStatus } from '../api';
+import type { ModelStatus, OwnCommand } from '../api';
+import { commandName } from '../commands';
 import { Logo } from './Logo';
 
 /** Подсказки во время загрузки: чередуются с этапом («Читаю модель с диска…»). */
 const LOADING_HINTS = [
-  'Пока модель грузится, лучше не запускать игры',
-  'Первый запуск после включения компьютера дольше обычного',
-  'Чем больше память модели, тем дольше загрузка',
-  'Модель грузится один раз, дальше ответы приходят сразу',
-  'Всё работает на вашем компьютере, без интернета',
+  'Игры занимают видеопамять и замедляют загрузку',
+  'Первая загрузка после включения компьютера дольше обычной',
+  'Чем больше контекст, тем дольше загрузка',
+  'Модель останется в видеопамяти до простоя или закрытия окна',
+  'Локальной модели интернет не нужен',
 ];
 
 /** Запуск не удался: понятный текст, «Попробовать снова» и подробности для знающих — свёрнуты. */
-function StartError({ status, onRetry }: { status: Extract<ModelStatus, { state: 'error' }>; onRetry: () => Promise<void> }) {
+function StartError({
+  status,
+  onRetry,
+  onApi,
+}: {
+  status: Extract<ModelStatus, { state: 'error' }>;
+  onRetry: () => Promise<void>;
+  /** Есть режим «API»: он работает и без модели на компьютере. */
+  onApi?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -42,6 +52,12 @@ function StartError({ status, onRetry }: { status: Extract<ModelStatus, { state:
             <I.Caret size={12} className={'start-error-caret' + (open ? ' open' : '')} />
           </button>
         )}
+        {onApi && (
+          <button className="btn" onClick={onApi}>
+            <I.Cloud size={14} />
+            Перейти в API
+          </button>
+        )}
       </div>
       {open && details && (
         <div className="start-error-details">
@@ -63,7 +79,7 @@ function StartError({ status, onRetry }: { status: Extract<ModelStatus, { state:
   );
 }
 
-export function LoadingScreen({ status, onRetry }: { status: ModelStatus; onRetry: () => Promise<void> }) {
+export function LoadingScreen({ status, onRetry, onApi }: { status: ModelStatus; onRetry: () => Promise<void>; onApi?: () => void }) {
   const progress = status.state === 'loading' ? (status.progress ?? 0) : 1;
   const loading = status.state === 'loading';
   // Такт раз в 4 секунды: чётный — этап загрузки, нечётный — очередная подсказка
@@ -82,7 +98,7 @@ export function LoadingScreen({ status, onRetry }: { status: ModelStatus; onRetr
         <Logo size={88} tile />
       </div>
       {status.state === 'error' ? (
-        <StartError status={status} onRetry={onRetry} />
+        <StartError status={status} onRetry={onRetry} onApi={onApi} />
       ) : (
         <>
           <h1>Запуск Synapane</h1>
@@ -122,8 +138,24 @@ export function Presence<T>({ when, children }: { when: T | null | undefined | f
     const t = window.setTimeout(() => setShown(false), CLOSE_MS);
     return () => window.clearTimeout(t);
   }, [open]);
+  // Меню у края узкого окна сдвигаем внутрь, чтобы его не обрезало
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const m = open ? box.current?.querySelector<HTMLElement>('.menu') : null;
+    if (!m) return;
+    m.style.translate = '';
+    m.style.animation = 'none';
+    const r = m.getBoundingClientRect();
+    m.style.animation = '';
+    const dx = r.left < 8 ? 8 - r.left : r.right > window.innerWidth - 8 ? window.innerWidth - 8 - r.right : 0;
+    if (dx) m.style.translate = `${dx}px 0`;
+  }, [open]);
   if ((!open && !shown) || last.current === null) return null;
-  return <div className={'presence' + (open ? '' : ' closing')}>{children(last.current)}</div>;
+  return (
+    <div ref={box} className={'presence' + (open ? '' : ' closing')}>
+      {children(last.current)}
+    </div>
+  );
 }
 
 /** Меню закрывается щелчком мимо и клавишей Esc — одинаково у всех меню. */
@@ -147,7 +179,7 @@ export function useDismiss(open: boolean, close: () => void, ...inside: RefObjec
   }, [open]);
 }
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Modal({ title, className = '', onClose, children }: { title: string; className?: string; onClose: () => void; children: ReactNode }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', onKey);
@@ -155,7 +187,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
   }, [onClose]);
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-label={title}>
+      <div className={`modal ${className}`} role="dialog" aria-label={title}>
         <div className="modal-header">
           <h2>{title}</h2>
           <button className="icon-btn" onClick={onClose} aria-label="Закрыть">
@@ -277,6 +309,62 @@ export function PromptModal({
 }
 
 /** Картинка во весь экран. model — её нарисовала нейросеть: в углу пометка с названием модели, true — без названия. */
+/** Своя команда: новая (name пустое) или уже сохранённая. */
+export function CommandModal({
+  initial,
+  taken,
+  onSave,
+  onClose,
+}: {
+  initial: OwnCommand;
+  /** Занятые имена: встроенные команды и остальные свои. */
+  taken: string[];
+  onSave: (c: OwnCommand) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(initial.name);
+  const [text, setText] = useState(initial.text);
+  const busy = taken.includes(name);
+  const ready = !!name && !!text.trim() && !busy;
+  const submit = () => ready && onSave({ name, text: text.trim() });
+  return (
+    <Modal title={initial.name ? 'Изменить команду' : 'Новая команда'} onClose={onClose}>
+      <div className="command-form">
+        <label className="command-name">
+          <span>/</span>
+          <input
+            className="text-input"
+            autoFocus
+            value={name}
+            placeholder="имя"
+            aria-label="Имя команды"
+            onChange={(e) => setName(commandName(e.target.value))}
+            onKeyDown={(e) => e.key === 'Enter' && submit()}
+          />
+        </label>
+        <textarea
+          className="text-input text-area"
+          rows={6}
+          value={text}
+          placeholder="Что отправить модели"
+          aria-label="Текст команды"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && (e.ctrlKey || e.metaKey) && submit()}
+        />
+      </div>
+      <div className="modal-actions">
+        {busy && <span className="command-busy">Команда /{name} уже есть</span>}
+        <button className="btn" onClick={onClose}>
+          Отмена
+        </button>
+        <button className="btn primary" onClick={submit} disabled={!ready}>
+          Сохранить
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 export function Lightbox({ src, model, onClose }: { src: string; model?: string | true; onClose: () => void }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -292,7 +380,7 @@ export function Lightbox({ src, model, onClose }: { src: string; model?: string 
         <div className="image-view">
           <img src={src} alt="" />
           <span className="image-view-ai">
-            <I.Thinking size={13} />
+            <I.Thinking size={14} />
             Создано нейросетью{model !== true && ` · ${model}`}
           </span>
         </div>
@@ -306,21 +394,75 @@ export function Lightbox({ src, model, onClose }: { src: string; model?: string 
 export function DropOverlay() {
   return (
     <div className="drop-overlay">
-      <div className="drop-box">
-        <I.ImageAdd size={36} />
-        <div>Отпустите, чтобы прикрепить</div>
-        <div className="drop-hint">Картинки, текст и код, PDF, Word или целая папка</div>
+      <div className="drop-frame" />
+      <div className="drop-sheets" aria-hidden="true">
+        <span>
+          <I.ImageAdd size={28} />
+        </span>
+        <span>
+          <I.File size={28} />
+        </span>
+        <span>
+          <I.Folder size={28} />
+        </span>
       </div>
+      <h2>Отпустите, чтобы прикрепить</h2>
     </div>
   );
 }
 
-/** Уведомление сверху посередине области чата (offset — ширина левой панели). */
-export function Toast({ text, offset = 0 }: { text: string; offset?: number }) {
+export interface Note {
+  id: string;
+  text: string;
+  kind: 'info' | 'ok' | 'error';
+}
+const NOTE_ICON = { info: I.Info, ok: I.Done, error: I.Warning };
+
+/** Плашка уведомления: сама исчезает, пока на ней нет мыши; крестик закрывает сразу. */
+function Toast({ note, onClose }: { note: Note; onClose: (id: string) => void }) {
+  const [closing, setClosing] = useState(false);
+  const [hover, setHover] = useState(false);
+  const Icon = NOTE_ICON[note.kind];
+  useEffect(() => {
+    if (closing) {
+      const t = window.setTimeout(() => onClose(note.id), 140);
+      return () => window.clearTimeout(t);
+    }
+    if (hover) return;
+    // Длинный текст и ошибка висят дольше: их надо успеть прочитать
+    const ms = Math.min(10_000, Math.max(note.kind === 'error' ? 6000 : 3500, note.text.length * 70));
+    const t = window.setTimeout(() => setClosing(true), ms);
+    return () => window.clearTimeout(t);
+  }, [closing, hover, note, onClose]);
   return (
-    <div className="toast" role="status" style={{ left: `calc(50% + ${offset / 2}px)` }}>
-      <I.Info size={16} />
-      <span>{text}</span>
+    <div
+      className={'toast ' + note.kind + (closing ? ' closing' : '')}
+      role={note.kind === 'error' ? 'alert' : 'status'}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+    >
+      <Icon size={18} />
+      <span>{note.text}</span>
+      <button className="icon-btn small" aria-label="Закрыть" onClick={() => setClosing(true)}>
+        <I.Close size={14} />
+      </button>
+    </div>
+  );
+}
+
+/** Уведомления в правом верхнем углу. offline — связь с сервером пропала: висит, пока не вернётся. */
+export function Toasts({ notes, offline, onClose }: { notes: Note[]; offline: boolean; onClose: (id: string) => void }) {
+  return (
+    <div className="toasts">
+      {offline && (
+        <div className="toast error" role="alert">
+          <I.Warning size={18} />
+          <span>Нет связи с Synapane. Запустите его ярлык ещё раз.</span>
+        </div>
+      )}
+      {notes.map((n) => (
+        <Toast key={n.id} note={n} onClose={onClose} />
+      ))}
     </div>
   );
 }

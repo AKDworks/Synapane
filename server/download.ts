@@ -4,10 +4,12 @@
  * Качаем в файл .part и продолжаем с того же места, если загрузку остановили или оборвалась сеть.
  * Большие файлы — в несколько потоков: Hugging Face ограничивает скорость одного соединения.
  */
+import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { zstdDecompressSync } from 'node:zlib';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { CatalogModel, DownloadState, ImageModel, VoiceModel } from '../src/api/types.ts';
@@ -19,7 +21,8 @@ import { gpuSummary } from './gpu.ts';
  * mmproj — «глаза» для картинок, последнее число — предел памяти модели в тысячах токенов. Инструменты и размышления
  * есть у всех (проверено по шаблонам разговора). base — имя для ссылки «другие версии» (в том числе переделанные, вроде Heretic).
  */
-const CATALOG: (CatalogModel & { repo: string; base: string; files: { path: string; mb: number }[] })[] = [
+type CatalogEntry = Omit<CatalogModel, 'builds'> & { repo: string; base: string; files: { path: string; mb: number }[] };
+const CATALOG: CatalogEntry[] = [
   m('qwen3.5-4b', 'Qwen3.5 4B', 'qwen', 'Компактная модель для простых задач', 'unsloth/Qwen3.5-4B-GGUF', 'Qwen3.5-4B', [['Qwen3.5-4B-Q4_K_M.gguf', 2614], ['mmproj-F16.gguf', 641]], 256),
   m('qwen3.5-9b', 'Qwen3.5 9B', 'qwen', 'Сбалансированная модель на каждый день', 'unsloth/Qwen3.5-9B-GGUF', 'Qwen3.5-9B', [['Qwen3.5-9B-Q4_K_M.gguf', 5417], ['mmproj-F16.gguf', 876]], 256),
   m('qwen3.8-27b', 'Qwen3.8 27B', 'qwen', 'Глубокие рассуждения, умеренная скорость', 'unsloth/Qwen3.8-27B-GGUF', 'Qwen3.8-27B', [['Qwen3.8-27B-UD-Q4_K_M.gguf', 15797], ['mmproj-F16.gguf', 885]], 256),
@@ -42,6 +45,106 @@ const CATALOG: (CatalogModel & { repo: string; base: string; files: { path: stri
   m('glm-4.7-flash', 'GLM-4.7-Flash 30B A3B', 'zhipu', 'Сильна в коде и работе с инструментами, только текст', 'unsloth/GLM-4.7-Flash-GGUF', 'GLM-4.7-Flash', [['GLM-4.7-Flash-UD-Q4_K_XL.gguf', 16709]], 198),
 ];
 
+/**
+ * Другие сборки тех же моделей (квантования): легче и точнее основной. По три на модель, чтобы список не разрастался.
+ * Скачиваются в ту же папку, «глаза» и дополнение у всех сборок общие. Номер сборки: <модель>@<квантование>.
+ */
+const MORE: Record<string, [string, number][][]> = {
+  'qwen3.5-4b': [
+    [['Qwen3.5-4B-UD-Q3_K_XL.gguf', 2324]],
+    [['Qwen3.5-4B-Q6_K.gguf', 3363]],
+    [['Qwen3.5-4B-Q8_0.gguf', 4275]],
+  ],
+  'qwen3.5-9b': [
+    [['Qwen3.5-9B-UD-Q3_K_XL.gguf', 4820]],
+    [['Qwen3.5-9B-Q6_K.gguf', 7113]],
+    [['Qwen3.5-9B-Q8_0.gguf', 9086]],
+  ],
+  'qwen3.8-27b': [
+    [['Qwen3.8-27B-UD-IQ3_XXS.gguf', 10428]],
+    [['Qwen3.8-27B-UD-Q3_K_XL.gguf', 12537]],
+    [['Qwen3.8-27B-UD-Q6_K.gguf', 20962]],
+  ],
+  'qwen4-35b-a3b': [
+    [['UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf', 16417], ['UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf', 10987]],
+    [['UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf', 19566], ['UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf', 10987]],
+    [['UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf', 27835], ['UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf', 20752]],
+  ],
+  'qwen4-35b-a3b-heretic': [
+    [['Qwen4-35B-A3B-Heretic-IQ2_M.gguf', 22941]],
+    [['Qwen4-35B-A3B-Heretic-Q4_K_M.gguf', 34340]],
+    [['Qwen4-35B-A3B-Heretic-Q6_K.gguf', 48647]],
+  ],
+  'gemma-4-e4b': [
+    [['gemma-4-E4B-it-UD-Q3_K_XL.gguf', 4376]],
+    [['gemma-4-E4B-it-Q6_K.gguf', 6747]],
+    [['gemma-4-E4B-it-Q8_0.gguf', 7813]],
+  ],
+  'gemma-4-12b': [
+    [['gemma-4-12b-it-UD-Q3_K_XL.gguf', 5744]],
+    [['gemma-4-12b-it-Q6_K.gguf', 9333]],
+    [['gemma-4-12b-it-Q8_0.gguf', 12083]],
+  ],
+  'gemma-4-26b-a4b': [
+    [['gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf', 12309]],
+    [['gemma-4-26B-A4B-it-UD-Q5_K_M.gguf', 20171]],
+    [['gemma-4-26B-A4B-it-UD-Q6_K.gguf', 22099]],
+  ],
+  'nemotron-3.5-bolt-e4b': [
+    [['NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf', 4024]],
+    [['NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q6_K_XL.gguf', 6923]],
+    [['NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q8_K_XL.gguf', 7813]],
+  ],
+  'lfm2.5-24b-a2b': [
+    [['LFM2.5-24B-A2B-UD-Q3_K_XL.gguf', 10440]],
+    [['LFM2.5-24B-A2B-UD-Q6_K_XL.gguf', 20848]],
+    [['LFM2.5-24B-A2B-Q8_0.gguf', 24313]],
+  ],
+  'glm-4.7-flash': [
+    [['GLM-4.7-Flash-UD-Q3_K_XL.gguf', 13144]],
+    [['GLM-4.7-Flash-UD-Q5_K_XL.gguf', 20689]],
+    [['GLM-4.7-Flash-UD-Q6_K_XL.gguf', 24963]],
+  ],
+};
+/**
+ * Таблица Qwen4: модель берёт из неё по нескольку строк на слово, и она остаётся на диске. У Unsloth это весь
+ * второй файл, у Heretic — часть единственного, МБ.
+ */
+const TABLE_FILE = /A3B-UD-\w+-00002-of-00002\.gguf$/;
+const TABLE_PART: Record<string, number> = {
+  'Qwen4-35B-A3B-Heretic-IQ2_M.gguf': 10987,
+  'Qwen4-35B-A3B-Heretic-IQ3_M.gguf': 10987,
+  'Qwen4-35B-A3B-Heretic-Q4_K_M.gguf': 13428,
+  'Qwen4-35B-A3B-Heretic-Q6_K.gguf': 20752,
+};
+const tableOf = (f: { path: string; mb: number }) => (TABLE_FILE.test(f.path) ? f.mb : (TABLE_PART[f.path] ?? 0));
+
+interface Build {
+  id: string;
+  quant: string;
+  sizeMb: number;
+  tableMb: number;
+  /** Файлы самой сборки; первым — тот, что открывает llama-server. */
+  own: { path: string; mb: number }[];
+}
+const isExtra = (p: string) => /mmproj|denseonly/i.test(p);
+/** Все сборки модели от лёгкой к точной; у основной номер самой модели. */
+function buildsOf(e: CatalogEntry): Build[] {
+  const build = (own: { path: string; mb: number }[], main: boolean): Build => {
+    const quant = quantOf(own[0].path) ?? '';
+    return { id: main ? e.id : `${e.id}@${quant}`, quant, sizeMb: own.reduce((s, f) => s + f.mb, 0), tableMb: own.reduce((s, f) => s + tableOf(f), 0), own };
+  };
+  return [build(e.files.filter((f) => !isExtra(f.path)), true), ...(MORE[e.id] ?? []).map((l) => build(l.map(([path, mb]) => ({ path, mb })), false))].sort((a, b) => a.sizeMb - b.sizeMb);
+}
+/** Модель и сборка по номеру. */
+function findBuild(id: string): { entry: CatalogEntry; build: Build } | null {
+  const entry = CATALOG.find((x) => x.id === id.split('@')[0]);
+  const build = entry && buildsOf(entry).find((b) => b.id === id);
+  return entry && build ? { entry, build } : null;
+}
+const inFolder = (e: CatalogEntry, p: string) => path.join(modelsDir(), e.id, path.basename(p));
+const buildReady = (e: CatalogEntry, b: Build) => b.own.every((f) => fs.existsSync(inFolder(e, f.path)));
+
 function m(id: string, name: string, family: string, desc: string, repo: string, base: string, files: [string, number][], contextK: number) {
   return {
     id,
@@ -62,9 +165,13 @@ function m(id: string, name: string, family: string, desc: string, repo: string,
 }
 
 export const catalog = (): CatalogModel[] =>
-  CATALOG.map(({ repo: _r, base: _b, files: _f, ...m }) => {
-    const path = downloadedModel(m.id);
-    return path ? { ...m, path, diskMb: diskMb(m.id) } : m;
+  CATALOG.map((e) => {
+    const { repo: _r, base: _b, files: _f, ...m } = e;
+    const builds = buildsOf(e).map(({ id, quant, sizeMb, tableMb }) => {
+      const path = downloadedModel(id);
+      return { id, quant, sizeMb, ...(tableMb ? { tableMb } : {}), ...(path ? { path, diskMb: diskMb(id) } : {}) };
+    });
+    return { ...m, builds };
   });
 
 /** files — что качает загрузка: при отмене это удаляется вместе с недокачанными кусками. */
@@ -302,46 +409,128 @@ export function unzip(zip: string, to: string): Promise<void> {
   );
 }
 
-/** stopModel — перед заменой старой сборки: файлы работающей программы Windows удалить не даст. */
-export async function startServerDownload(stopModel: () => Promise<unknown>) {
-  const kind = buildKind();
-  type Asset = { name: string; size: number; browser_download_url: string };
+type Asset = { name: string; size: number; browser_download_url: string };
+type Pick = (list: Asset[]) => Asset[] | null;
+const LLAMA_REPO = 'https://github.com/ggml-org/llama.cpp/releases';
+
+/**
+ * Обычные страницы GitHub. API без входа пускает лишь 60 запросов в час с адреса, а в колледже или офисе адрес
+ * один на всех. У самых свежих выпусков файлы ещё собираются, поэтому смотрим несколько подряд.
+ */
+async function fromPages(pick: Pick): Promise<Asset[] | null> {
+  const get = async (url: string, method = 'GET') => {
+    const r = await fetch(url, { method, headers: { 'user-agent': 'Synapane' }, signal: AbortSignal.timeout(15_000) });
+    if (!r.ok) throw new Error(`GitHub ответил ${r.status}`);
+    return r;
+  };
+  const feed = await (await get(LLAMA_REPO + '.atom')).text();
+  for (const tag of new Set([...feed.matchAll(/\/releases\/tag\/(b\d+)/g)].map((m) => m[1]))) {
+    const page = await (await get(`${LLAMA_REPO}/expanded_assets/${tag}`)).text();
+    const names = [...page.matchAll(/href="[^"]*\/releases\/download\/b\d+\/([\w.-]+)"/g)].map((m) => m[1]);
+    const found = pick(names.map((name) => ({ name, size: 0, browser_download_url: `${LLAMA_REPO}/download/${tag}/${name}` })));
+    if (!found) continue;
+    return Promise.all(
+      found.map(async (a) => {
+        const size = Number((await get(a.browser_download_url, 'HEAD')).headers.get('content-length'));
+        if (!size) throw new Error('GitHub не сказал размер файла');
+        return { ...a, size };
+      }),
+    );
+  }
+  return null;
+}
+
+async function fromApi(pick: Pick): Promise<Asset[] | null> {
   const res = await fetch('https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10', {
     headers: { 'user-agent': 'Synapane', accept: 'application/vnd.github+json' },
+    signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) throw new Error(`GitHub ответил ${res.status}`);
-  const releases = (await res.json()) as { assets: Asset[] }[];
+  for (const r of (await res.json()) as { assets: Asset[] }[]) {
+    const found = pick(r.assets);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Почему llama-server не запускается: на чистой Windows обычно нет библиотек Visual C++, их ставят отдельно. */
+export function whyNoStart(): string | null {
+  const dir = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+  return ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'].every((n) => fs.existsSync(path.join(dir, n)))
+    ? null
+    : 'в Windows нет компонента Microsoft Visual C++. Установите его с https://aka.ms/vc14/vc_redist.x64.exe и повторите';
+}
+
+/** Самая свежая сборка llama.cpp для этой видеокарты. */
+export async function latestServer(): Promise<{ build: number; assets: Asset[]; totalMb: number }> {
+  const kind = buildKind();
   const want =
     kind === 'vulkan'
       ? [/^llama-b\d+-bin-win-vulkan-x64\.zip$/]
       : kind === 'cuda-13'
         ? [/^llama-b\d+-bin-win-cuda-13[\d.]*-x64\.zip$/, /^cudart-llama-bin-win-cuda-13[\d.]*-x64\.zip$/]
         : [/^llama-b\d+-bin-win-cuda-12[\d.]*-x64\.zip$/, /^cudart-llama-bin-win-cuda-12[\d.]*-x64\.zip$/];
-  let assets: Asset[] | null = null;
-  for (const r of releases) {
-    const found = want.map((re) => r.assets.find((a) => re.test(a.name)));
-    if (found.every(Boolean)) {
-      assets = found as Asset[];
-      break;
-    }
-  }
+  const pick = (list: Asset[]) => {
+    const found = want.map((re) => list.find((a) => re.test(a.name)));
+    return found.every(Boolean) ? (found as Asset[]) : null;
+  };
+  const assets = await fromPages(pick).catch(() => null) ?? await fromApi(pick);
   if (!assets) throw new Error('не нашёл сборку llama.cpp для Windows');
-  const totalMb = assets.reduce((s, a) => s + a.size, 0) / MB;
+  return { build: Number(/-b(\d+)-/.exec(assets[0].name)![1]), assets, totalMb: assets.reduce((s, a) => s + a.size, 0) / MB };
+}
+
+/** Номер сборки llama.cpp по самой программе; null — не запустилась или не сказала. */
+const builds = new Map<string, number>();
+export async function serverBuild(exe: string): Promise<number | null> {
+  if (!exe || !fs.existsSync(exe)) return null;
+  const st = fs.statSync(exe);
+  const key = `${exe}|${st.mtimeMs}|${st.size}`;
+  if (!builds.has(key)) {
+    // Испорченный файл Windows отказывается запускать сразу, с исключением
+    const text = await new Promise<string>((resolve) =>
+      execFile(exe, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 }, (_e, out, err) => resolve(`${out ?? ''}${err ?? ''}`)),
+    ).catch(() => '');
+    // «version: 1.2.0-dev (build 13706, commit …)», раньше — «version: 6123 (…)»
+    const n = Number((/build (\d+)/.exec(text) ?? /version: (\d+)/.exec(text))?.[1]);
+    if (!n) return null;
+    builds.set(key, n);
+  }
+  return builds.get(key)!;
+}
+
+/**
+ * stopModel — перед заменой старой сборки: файлы работающей программы Windows удалить не даст. Вернёт причину, если нельзя.
+ * onReady — новая сборка на месте.
+ */
+export async function startServerDownload(stopModel: () => Promise<string | null>, onReady?: (exe: string) => Promise<unknown>) {
+  const { assets, totalMb } = await latestServer();
   await checkSpace(dataDir, totalMb * 2.5);
   const tmp = path.join(dataDir, 'downloads');
   run('server', totalMb, assets.map((a) => path.join(tmp, a.name)), async (job, signal) => {
     const files = assets.map((a) => ({ a, file: path.join(tmp, a.name) }));
     job.doneMb = files.reduce((s, f) => s + already(f.file), 0) / MB;
     for (const { a, file } of files) await fetchTo(a.browser_download_url, file, signal, (n) => (job.doneMb += n / MB));
-    // Распаковываем в чистую папку: старые файлы другой сборки не смешиваются с новыми
+    // Распаковываем рядом и меняем папку, только когда новая сборка запускается: старая работает до последнего
     const dir = llamaDir();
-    if (fs.existsSync(dir)) await stopModel();
-    await fsp.rm(dir, { recursive: true, force: true });
-    await fsp.mkdir(dir, { recursive: true });
-    for (const { file } of files) await unzip(file, dir);
-    const exe = findExe(dir);
-    if (!exe) throw new Error('в архиве нет llama-server.exe');
+    const fresh = dir + '.new';
+    await fsp.rm(fresh, { recursive: true, force: true });
+    await fsp.mkdir(fresh, { recursive: true });
+    for (const { file } of files) await unzip(file, fresh);
+    const found = findExe(fresh);
+    builds.clear();
+    if (!found) throw new Error('в архиве нет llama-server.exe');
+    if (!(await serverBuild(found))) {
+      await fsp.rm(fresh, { recursive: true, force: true });
+      throw new Error(whyNoStart() ?? 'новая сборка llama.cpp на этом компьютере не запускается');
+    }
+    const busy = fs.existsSync(dir) ? await stopModel() : null;
+    if (busy) throw new Error(busy);
+    await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    await fsp.rename(fresh, dir);
+    builds.clear();
     for (const { file } of files) await fsp.rm(file, { force: true });
+    const exe = path.join(dir, path.relative(fresh, found));
+    await onReady?.(exe);
     return exe;
   });
 }
@@ -349,11 +538,14 @@ export async function startServerDownload(stopModel: () => Promise<unknown>) {
 // ---------- Модели ----------
 
 export async function startModelDownload(id: string) {
-  const m = CATALOG.find((x) => x.id === id);
-  if (!m) throw new Error('нет такой модели');
+  const found = findBuild(id);
+  if (!found) throw new Error('нет такой модели');
+  const { entry: m, build } = found;
   const dir = path.join(modelsDir(), m.id);
-  const totalMb = m.files.reduce((s, f) => s + f.mb, 0);
-  const files = m.files.map((f) => ({ url: `https://huggingface.co/${m.repo}/resolve/main/${f.path}`, file: path.join(dir, path.basename(f.path)) }));
+  // «Глаза» уже скачаны с другой сборкой — второй раз не качаем и при отмене не трогаем
+  const parts = [...build.own, ...m.files.filter((f) => isExtra(f.path) && !fs.existsSync(inFolder(m, f.path)))];
+  const totalMb = parts.reduce((s, f) => s + f.mb, 0);
+  const files = parts.map((f) => ({ url: `https://huggingface.co/${m.repo}/resolve/main/${f.path}`, file: inFolder(m, f.path) }));
   const haveMb = files.reduce((s, f) => s + already(f.file), 0) / MB;
   await checkSpace(dir, totalMb - haveMb);
   run(id, totalMb, files.map((f) => f.file), async (job, signal) => {
@@ -377,7 +569,7 @@ const VOICE: (VoiceModel & { archive: string; kind: VoiceKind })[] = [
     author: 'Сбер',
     family: 'salute',
     link: 'https://huggingface.co/ai-sage/GigaAM-v4',
-    desc: 'Лучшая точность для русского, сама ставит знаки препинания',
+    desc: 'Лучшая точность для русского, с пунктуацией',
     langs: 'Русский, английский',
     sizeMb: 159,
     archive: 'sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28',
@@ -389,7 +581,7 @@ const VOICE: (VoiceModel & { archive: string; kind: VoiceKind })[] = [
     author: 'k2',
     family: 'k2',
     link: 'https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-ru-2025-04-20',
-    desc: 'Лёгкая модель для слабых компьютеров',
+    desc: 'Лёгкая, для слабых процессоров',
     langs: 'Русский',
     sizeMb: 57,
     archive: 'sherpa-onnx-zipformer-ru-int8-2025-04-20',
@@ -401,7 +593,7 @@ const VOICE: (VoiceModel & { archive: string; kind: VoiceKind })[] = [
     author: 'Alpha Cephei',
     family: 'vosk',
     link: 'https://huggingface.co/alphacep/vosk-model-small-ru',
-    desc: 'Самая лёгкая, подойдёт любому компьютеру',
+    desc: 'Минимальный размер',
     langs: 'Русский',
     sizeMb: 23,
     archive: 'sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16',
@@ -440,6 +632,98 @@ export function voiceModel(id: string): { dir: string; kind: VoiceKind } | null 
 
 export const isVoiceModel = (id: string) => VOICE.some((x) => x.id === id);
 
+// ---------- Перевод ----------
+
+/**
+ * Модели перевода, работают на процессоре (server/bergamot.ts). firefox — вид модели в списке Mozilla.
+ */
+const TRANSLATORS: (VoiceModel & { firefox: string })[] = [
+  {
+    id: 'firefox-ru-en',
+    name: 'Firefox RU-EN',
+    author: 'Mozilla',
+    family: 'firefox',
+    link: 'https://github.com/mozilla/translations',
+    desc: 'Маленькая, переводит мгновенно',
+    langs: 'Русский',
+    sizeMb: 25,
+    firefox: 'base-memory',
+  },
+];
+export const translatorDir = () => path.join(dataDir, 'translate');
+/** Движок: общий, качается с первой моделью. */
+export const bergamotDir = () => path.join(translatorDir(), 'bergamot');
+const bergamotReady = () => ['js', 'wasm'].every((x) => fs.existsSync(path.join(bergamotDir(), 'bergamot-translator-worker.' + x)));
+export const isTranslator = (id: string) => TRANSLATORS.some((x) => x.id === id);
+/** Папка скачанного переводчика. */
+export function translatorFile(id: string | null): string | null {
+  const m = TRANSLATORS.find((x) => x.id === id);
+  if (!m) return null;
+  const dir = path.join(translatorDir(), m.id);
+  return bergamotReady() && ['model', 'lex', 'vocab'].every((x) => fs.existsSync(path.join(dir, x + '.bin'))) ? dir : null;
+}
+export const translators = (): VoiceModel[] =>
+  TRANSLATORS.map(({ id, name, author, family, link, desc, langs, sizeMb }) => {
+    const v = { id, name, author, family, link, desc, langs, sizeMb };
+    const file = translatorFile(id);
+    return file ? { ...v, path: file, diskMb: diskMb(id) } : v;
+  });
+
+/** Список моделей перевода Firefox: адреса файлов в нём меняются с каждым обновлением. */
+const FIREFOX = 'https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models-v2/records';
+const FIREFOX_FILES = 'https://firefox-settings-attachments.cdn.mozilla.net/';
+type FirefoxFile = { version: string; fileType: string; architecture: string; sourceLanguage: string; targetLanguage: string; decompressedHash: string; attachment: { location: string } };
+const BERGAMOT = 'https://registry.npmjs.org/@browsermt/bergamot-translator/-/bergamot-translator-0.4.9.tgz';
+const BERGAMOT_SHA512 = 'bNuuCwM/JnsIYQCKXcYKFT4Qc5vLMoB8Nbvz8ReIgs7xzebK8Sa+R8iEK8mLvNBe/WaZ6zrPaUQilLsRT/ea8Q==';
+
+/** Скачать небольшой файл в память. */
+async function fetchSmall(url: string, signal: AbortSignal, onBytes: (n: number) => void): Promise<Buffer> {
+  const r = await fetch(url, { headers: { 'user-agent': 'Synapane' }, signal });
+  if (!r.ok || !r.body) throw new Error(`сервер ответил ${r.status}`);
+  const parts: Uint8Array[] = [];
+  for await (const x of r.body as unknown as AsyncIterable<Uint8Array>) {
+    parts.push(x);
+    onBytes(x.length);
+  }
+  return Buffer.concat(parts);
+}
+
+export async function startTranslatorDownload(id: string) {
+  const m = TRANSLATORS.find((x) => x.id === id);
+  if (!m) throw new Error('нет такой модели');
+  await checkSpace(dataDir, m.sizeMb * 2);
+  run(id, m.sizeMb, [], async (job, signal) => {
+    const onBytes = (n: number) => (job.doneMb = Math.min(m.sizeMb, job.doneMb + n / MB));
+    job.doneMb = 0;
+    if (!bergamotReady()) {
+      const tgz = await fetchSmall(BERGAMOT, signal, onBytes);
+      if (createHash('sha512').update(tgz).digest('base64') !== BERGAMOT_SHA512) throw new Error('файл движка повреждён');
+      const tmp = path.join(dataDir, 'downloads', 'bergamot');
+      await fsp.rm(tmp, { recursive: true, force: true });
+      await fsp.mkdir(tmp, { recursive: true });
+      await fsp.writeFile(path.join(tmp, 'engine.tgz'), tgz);
+      await unzip(path.join(tmp, 'engine.tgz'), tmp);
+      await fsp.mkdir(bergamotDir(), { recursive: true });
+      for (const x of ['js', 'wasm']) await fsp.copyFile(path.join(tmp, 'package', 'worker', 'bergamot-translator-worker.' + x), path.join(bergamotDir(), 'bergamot-translator-worker.' + x));
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+    const list = (JSON.parse((await fetchSmall(FIREFOX, signal, () => {})).toString('utf8')) as { data: FirefoxFile[] }).data
+      .filter((x) => x.sourceLanguage === 'ru' && x.targetLanguage === 'en' && x.architecture === m.firefox)
+      .sort((a, b) => parseFloat(b.version) - parseFloat(a.version));
+    const dir = path.join(translatorDir(), m.id);
+    await fsp.mkdir(dir, { recursive: true });
+    for (const type of ['vocab', 'lex', 'model']) {
+      // Все три файла — одной версии
+      const f = list.find((x) => x.fileType === type && x.version === list[0].version);
+      if (!f) throw new Error('у Mozilla больше нет этой модели');
+      const data = zstdDecompressSync(await fetchSmall(FIREFOX_FILES + f.attachment.location, signal, onBytes));
+      if (createHash('sha256').update(data).digest('hex') !== f.decompressedHash) throw new Error('файл модели повреждён');
+      await fsp.writeFile(path.join(dir, type + '.bin'), data);
+    }
+    return dir;
+  });
+}
+
 export async function startVoiceDownload(id: string) {
   const m = VOICE.find((x) => x.id === id);
   if (!m) throw new Error('нет такой модели');
@@ -461,10 +745,11 @@ export async function startVoiceDownload(id: string) {
 
 /** Модель скачана раньше — путь к её файлу (для мастера: показать как «уже есть»). */
 export function downloadedModel(id: string): string | null {
-  const m = CATALOG.find((x) => x.id === id);
-  if (!m) return null;
-  const f = path.join(modelsDir(), m.id, path.basename(m.files[0].path));
-  return m.files.every((x) => fs.existsSync(path.join(modelsDir(), m.id, path.basename(x.path)))) ? f : null;
+  const found = findBuild(id);
+  if (!found || !buildReady(found.entry, found.build)) return null;
+  // «Глаза» и дополнение ещё докачиваются
+  if (jobs.get(id)?.state === 'running' || !found.entry.files.every((f) => !isExtra(f.path) || fs.existsSync(inFolder(found.entry, f.path)))) return null;
+  return inFolder(found.entry, found.build.own[0].path);
 }
 
 // ---------- Картинки: движок stable-diffusion.cpp и модели ----------
@@ -482,6 +767,30 @@ type ImageFile = { repo: string; path: string; dir: 'diffusion_models' | 'text_e
  * ему нужны три файла — сама модель, «понимающая текст» языковая модель и VAE (переводит результат в пиксели).
  */
 type ImageEntry = ImageModel & { recipe: string; files: ImageFile[] };
+/** Другие сборки той же модели: вместо первого файла — этот. */
+const IMAGE_BUILDS: Record<string, { quant: string; more: { quant: string; repo: string; path: string; mb: number }[] }> = {
+  'z-image-turbo': {
+    quant: 'Q4_K',
+    more: [
+      { quant: 'Q6_K', repo: 'leejet/Z-Image-Turbo-GGUF', path: 'z_image_turbo-Q6_K.gguf', mb: 5019 },
+      { quant: 'Q8_0', repo: 'leejet/Z-Image-Turbo-GGUF', path: 'z_image_turbo-Q8_0.gguf', mb: 6273 },
+    ],
+  },
+  'flux2-klein-4b': {
+    quant: 'Q4_K_M',
+    more: [
+      { quant: 'Q6_K', repo: 'unsloth/FLUX.2-klein-4B-GGUF', path: 'flux-2-klein-4b-Q6_K.gguf', mb: 3251 },
+      { quant: 'Q8_0', repo: 'unsloth/FLUX.2-klein-4B-GGUF', path: 'flux-2-klein-4b-Q8_0.gguf', mb: 4101 },
+    ],
+  },
+  'flux3-klein': {
+    quant: 'Q4_K_XL',
+    more: [
+      { quant: 'Q6_K', repo: 'unsloth/flux-3-image-klein-GGUF', path: 'flux-3-image-klein-Q6_K.gguf', mb: 4578 },
+      { quant: 'Q8_0', repo: 'unsloth/flux-3-image-klein-GGUF', path: 'flux-3-image-klein-Q8_0.gguf', mb: 5811 },
+    ],
+  },
+};
 const IMAGE: ImageEntry[] = (
   [
   {
@@ -490,7 +799,7 @@ const IMAGE: ImageEntry[] = (
     author: 'Tongyi-MAI',
     family: 'tongyi',
     link: 'https://huggingface.co/Tongyi-MAI/Z-Image-Turbo',
-    desc: 'Основная модель: быстрая, фотореалистичная',
+    desc: 'Быстрая, фотореалистичная',
     sizeMb: 0,
     recipe: 'z-image-turbo',
     files: [
@@ -512,7 +821,24 @@ const IMAGE: ImageEntry[] = (
     files: [
       { repo: 'unsloth/FLUX.2-klein-4B-GGUF', path: 'flux-2-klein-4b-Q4_K_M.gguf', dir: 'diffusion_models', mb: 2484 },
       { repo: 'unsloth/Qwen3-4B-GGUF', path: 'Qwen3-4B-Q4_K_M.gguf', dir: 'text_encoders', mb: 2382 },
-      { repo: 'Comfy-Org/flux2-klein-4B', path: 'split_files/vae/flux2-vae.safetensors', dir: 'vae', mb: 321 },
+      { repo: 'Comfy-Org/Flux-2-Klein-4B', path: 'split_files/vae/flux2-vae.safetensors', dir: 'vae', mb: 321 },
+    ],
+  },
+  {
+    id: 'flux3-klein',
+    name: 'FLUX 3 Image Klein',
+    author: 'Black Forest Labs',
+    family: 'bfl',
+    link: 'https://huggingface.co/black-forest-labs/flux-3-image-klein',
+    desc: 'Рисует и правит изображения по образцам',
+    sizeMb: 0,
+    edit: true,
+    lettering: true,
+    recipe: 'flux3-klein',
+    files: [
+      { repo: 'unsloth/flux-3-image-klein-GGUF', path: 'flux-3-image-klein-UD-Q4_K_XL.gguf', dir: 'diffusion_models', mb: 3748 },
+      { repo: 'Qwen/Qwen3-VL-4B-Instruct-GGUF', path: 'Qwen3VL-4B-Instruct-Q4_K_M.gguf', dir: 'text_encoders', mb: 2382 },
+      { repo: 'Comfy-Org/Flux-2-Klein-4B', path: 'split_files/vae/flux2-vae.safetensors', dir: 'vae', mb: 321 },
     ],
   },
   {
@@ -521,7 +847,7 @@ const IMAGE: ImageEntry[] = (
     author: 'Qwen',
     family: 'qwen',
     link: 'https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo',
-    desc: 'Самая умелая, но тяжелее остальных',
+    desc: 'Больше всего возможностей, самая тяжёлая',
     sizeMb: 0,
     edit: true,
     lettering: true,
@@ -535,7 +861,17 @@ const IMAGE: ImageEntry[] = (
     ],
   },
   ] as ImageEntry[]
-).map((m) => ({ ...m, sizeMb: m.files.reduce((s, f) => s + f.mb, 0) }));
+)
+  .flatMap((m): ImageEntry[] => {
+    const b = IMAGE_BUILDS[m.id];
+    if (!b) return [m];
+    const all = [
+      { ...m, base: m.id, quant: b.quant },
+      ...b.more.map(({ quant, ...f }) => ({ ...m, id: `${m.id}@${quant}`, base: m.id, quant, files: [{ ...f, dir: m.files[0].dir }, ...m.files.slice(1)] })),
+    ];
+    return all.sort((x, y) => x.files[0].mb - y.files[0].mb);
+  })
+  .map((m) => ({ ...m, sizeMb: m.files.reduce((s, f) => s + f.mb, 0) }));
 
 /** Путь файла модели внутри папки моделей (так его и называет sd-server). */
 const imageRel = (f: ImageFile) => `${f.dir}/${path.basename(f.path)}`;
@@ -547,7 +883,7 @@ export const VRAM_SPARE = 2500;
 export const imageModels = (): ImageModel[] =>
   IMAGE.map(({ recipe: _r, files, ...m }) => {
     const gpu = gpuSummary();
-    const fits = gpu ? { fits: gpu.totalMb >= files.reduce((s, f) => s + (f.forEdit ? 0 : f.mb), 0) + VRAM_SPARE } : {};
+    const fits = gpu ? { fits: !gpu.integrated && gpu.totalMb >= files.reduce((s, f) => s + (f.forEdit ? 0 : f.mb), 0) + VRAM_SPARE } : {};
     if (!imageReady({ files })) return { ...m, ...fits };
     const missing = files.filter((f) => !fs.existsSync(imageFile(f))).reduce((s, f) => s + f.mb, 0);
     return { ...m, ...fits, ...(missing ? { editMissingMb: missing } : {}), path: imageFile(files[0]), diskMb: diskMb(m.id) };
@@ -658,15 +994,23 @@ export async function startImageDownload(id: string) {
 function modelFiles(id: string): string[] {
   const voice = VOICE.find((x) => x.id === id);
   if (voice) return [path.join(voiceDir(), voice.id)];
+  const translator = TRANSLATORS.find((x) => x.id === id);
+  if (translator) return [path.join(translatorDir(), translator.id)];
   const image = IMAGE.find((x) => x.id === id);
   if (image) {
     const others = IMAGE.filter((x) => x.id !== id && (imageReady(x) || jobs.has(x.id)));
     const needed = new Set(others.flatMap((x) => x.files.map(imageFile)));
     return image.files.map(imageFile).filter((f) => !needed.has(f));
   }
-  const chat = CATALOG.find((x) => x.id === id);
-  return (chat?.files ?? []).map((f) => path.join(modelsDir(), id, path.basename(f.path)));
+  const chat = findBuild(id);
+  if (!chat) return [];
+  const { entry, build } = chat;
+  // «Глаза» и дополнение нужны и другим сборкам этой модели
+  const others = buildsOf(entry).some((b) => b.id !== id && (buildReady(entry, b) || jobs.has(b.id)));
+  return [...build.own, ...(others ? [] : entry.files.filter((f) => isExtra(f.path)))].map((f) => inFolder(entry, f.path));
 }
+/** Этот файл — часть модели с таким номером. */
+export const ownsFile = (id: string, file: string) => modelFiles(id).some((f) => path.resolve(f).toLowerCase() === path.resolve(file).toLowerCase());
 
 /** Сколько места освободится, МБ. */
 function diskMb(id: string): number {
@@ -693,5 +1037,6 @@ export async function deleteModel(id: string) {
   }
   jobs.delete(id);
   // Папка модели чата: если там лежит что-то ещё, она останется
-  if (CATALOG.some((x) => x.id === id)) await fsp.rmdir(path.join(modelsDir(), id)).catch(() => {});
+  const chat = findBuild(id);
+  if (chat) await fsp.rmdir(path.join(modelsDir(), chat.entry.id)).catch(() => {});
 }

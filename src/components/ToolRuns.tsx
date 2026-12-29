@@ -25,7 +25,17 @@ export const AgentContext = createContext<{
  * Плавное раскрытие (высота 0 → своя, как у «Размышлений»). Содержимое рисуется с первого открытия
  * и остаётся — чтобы и закрытие было плавным.
  */
-function Collapse({ open, children }: { open: boolean; children: ReactNode }) {
+/**
+ * Блок в чате и в панели: открывается и закрывается сразу, как «Показать ещё» у длинного сообщения.
+ * Плавно его раскрывать нельзя: длинный список команд каждый кадр сдвигал бы весь чат под собой.
+ */
+export function Reveal({ open, children }: { open: boolean; children: ReactNode }) {
+  const [shown, setShown] = useState(open);
+  if (open && !shown) setShown(true);
+  return shown ? <div hidden={!open}>{children}</div> : null;
+}
+
+export function Collapse({ open, children }: { open: boolean; children: ReactNode }) {
   const [shown, setShown] = useState(open);
   if (open && !shown) setShown(true);
   return (
@@ -36,21 +46,25 @@ function Collapse({ open, children }: { open: boolean; children: ReactNode }) {
 }
 
 function RunIcon({ run }: { run: ToolRun }) {
-  if (run.status === 'error') return <I.Warning size={15} />;
-  if (run.status === 'denied' || run.status === 'stopped') return <I.Denied size={15} />;
+  if (run.status === 'error') return <I.Warning size={16} />;
+  if (run.status === 'denied' || run.status === 'stopped') return <I.Denied size={16} />;
   const kind = toolKind(run.name);
-  if (kind === 'command' || kind === 'output' || kind === 'stop') return <I.TerminalCmd size={15} />;
-  if (kind === 'image') return <I.ImageAdd size={15} />;
-  if (kind === 'memory') return <I.Brain size={15} />;
+  if (kind === 'command' || kind === 'output' || kind === 'stop') return <I.TerminalCmd size={16} />;
+  if (kind === 'search' || kind === 'grep') return <I.Search size={16} />;
+  if (kind === 'page') return <I.Globe size={16} />;
+  if (kind === 'image') return <I.ImageAdd size={16} />;
+  if (kind === 'memory') return <I.Brain size={16} />;
   if (kind === 'doc')
-    return run.name === 'make_presentation' ? <I.Slides size={15} /> : run.name === 'make_spreadsheet' ? <I.Sheet size={15} /> : <I.Doc size={15} />;
-  if (kind === 'delete') return <I.Delete size={15} />;
-  if (kind === 'move') return <I.Rename size={15} />;
-  if (kind === 'list') return <I.ListFiles size={15} />;
-  if (kind === 'read') return <I.FileRead size={15} />;
-  if (kind === 'edit') return <I.FileEdit size={15} />;
-  return <I.FileNew size={15} />;
+    return run.name === 'make_presentation' ? <I.Slides size={16} /> : run.name === 'make_spreadsheet' ? <I.Sheet size={16} /> : <I.Doc size={16} />;
+  if (kind === 'delete') return <I.Delete size={16} />;
+  if (kind === 'move') return <I.Rename size={16} />;
+  if (kind === 'list') return <I.ListFiles size={16} />;
+  if (kind === 'read') return <I.FileRead size={16} />;
+  if (kind === 'edit') return <I.FileEdit size={16} />;
+  return <I.FileNew size={16} />;
 }
+
+const siteOf = (url: string) => url.replace(/^https?:\/\/(www\.)?/, '').split(/[/?#]/)[0];
 
 /** Что показать, если развернуть строку. */
 function RunBody({ run }: { run: ToolRun }) {
@@ -67,6 +81,18 @@ function RunBody({ run }: { run: ToolRun }) {
     );
   }
   if (run.status === 'error') return <pre className="tool-out error">{run.output}</pre>;
+  // Поиск и страницы: сами ссылки, их можно открыть и проверить
+  if (run.info?.links?.length)
+    return (
+      <div className="tool-links">
+        {run.info.links.map((l) => (
+          <a key={l.url} href={l.url} target="_blank" rel="noreferrer">
+            <span>{l.title}</span>
+            <i>{siteOf(l.url)}</i>
+          </a>
+        ))}
+      </div>
+    );
   if (kind === 'write' && typeof a.content === 'string') return <pre className="tool-out code">{a.content}</pre>;
   if (kind === 'edit' && typeof a.old_text === 'string') {
     return (
@@ -146,7 +172,7 @@ function ToolRow({ run }: { run: ToolRun }) {
       <span className={'tool-title' + (run.status === 'running' ? ' shimmer' : '')}>{title}</span>
       {/* Адрес сайта показываем в самой плашке «Открыть» — здесь не повторяем */}
       {meta && !preview?.url && <span className="tool-meta">{meta}</span>}
-      {extras ? null : expandable ? <I.Chevron size={15} className="tool-chevron" /> : <span className="tool-chevron-space" />}
+      {extras ? null : expandable ? <I.Chevron size={16} className="tool-chevron" /> : <span className="tool-chevron-space" />}
     </button>
   );
   const body =
@@ -156,11 +182,11 @@ function ToolRow({ run }: { run: ToolRun }) {
       </div>
     ) : (
       expandable && (
-        <Collapse open={open}>
+        <Reveal open={open}>
           <div className="tool-body">
             <RunBody run={run} />
           </div>
-        </Collapse>
+        </Reveal>
       )
     );
   if (!pending) {
@@ -183,15 +209,15 @@ function ToolRow({ run }: { run: ToolRun }) {
                 <I.External size={14} className="open-chip-icon" />
                 <span className="open-chip-label">Открыть</span>
               </button>
-              <button className="icon-btn small tool-open" aria-label="Показать в папке" data-tip="" onClick={() => openFile(run.info!.folder!, run.info!.file!, true)}>
-                <I.Folder size={15} />
+              <button className="icon-btn small tool-open" aria-label="Показать в Проводнике" data-tip="" onClick={() => openFile(run.info!.folder!, run.info!.file!, true)}>
+                <I.Folder size={16} />
               </button>
             </>
           )}
           {extras &&
             (expandable ? (
               <button className={'tool-more' + (open ? ' open' : '')} aria-label="Подробности" data-tip="" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-                <I.Chevron size={15} className="tool-chevron" />
+                <I.Chevron size={16} className="tool-chevron" />
               </button>
             ) : (
               <span className="tool-chevron-space" />
@@ -206,18 +232,18 @@ function ToolRow({ run }: { run: ToolRun }) {
         {run.status === 'done' && run.info?.image && (
           <div className="tool-image" style={imageBox(parseArgs(run.arguments).shape)}>
             {broken ? (
-              <span className="tool-image-gone">Картинка удалена</span>
+              <span className="tool-image-gone">Изображение удалено</span>
             ) : (
               <>
-                <button className="images-open" aria-label="Открыть картинку" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
+                <button className="images-open" aria-label="Открыть изображение" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
                   <img src={api.imageUrl(run.info.image)} alt="" onError={() => setBroken(true)} />
                 </button>
                 {/* В углу при наведении: посмотреть целиком и скачать — как на странице «Изображения» */}
-                <button className="tile-eye second" aria-label="Посмотреть картинку" data-tip="" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
+                <button className="tile-eye second" aria-label="Посмотреть изображение" data-tip="" onClick={() => openImage(api.imageUrl(run.info!.image!), run.info!.imageModel)}>
                   <I.Eye size={16} />
                 </button>
-                <a className="tile-eye" aria-label="Скачать картинку" data-tip="" href={api.imageUrl(run.info.image)} download={`synapane-${run.info.image}.png`}>
-                  <I.Download size={15} />
+                <a className="tile-eye" aria-label="Скачать изображение" data-tip="" href={api.imageUrl(run.info.image)} download={`synapane-${run.info.image}.png`}>
+                  <I.Download size={16} />
                 </a>
               </>
             )}
@@ -235,7 +261,9 @@ function ToolRow({ run }: { run: ToolRun }) {
           ? ['Удалить', 'Не удалять']
           : kind === 'move'
             ? ['Переименовать', 'Не переименовывать']
-            : ['Записать', 'Не записывать'];
+            : kind === 'page'
+              ? ['Открыть', 'Не открывать']
+              : ['Записать', 'Не записывать'];
   return (
     <div className="tool-confirm">
       {row}
@@ -291,16 +319,16 @@ function EditGroupRow({ runs }: { runs: ToolRun[] }) {
         </span>
         <span className={'tool-title' + (busy ? ' shimmer' : '')}>{title}</span>
         <span className="tool-meta">{meta.join(', ')}</span>
-        {expandable ? <I.Chevron size={15} className="tool-chevron" /> : <span className="tool-chevron-space" />}
+        {expandable ? <I.Chevron size={16} className="tool-chevron" /> : <span className="tool-chevron-space" />}
       </button>
       {expandable && (
-        <Collapse open={open}>
+        <Reveal open={open}>
           <div className="tool-body tool-body-list">
             {runs.map((r) => (
               <RunBody key={r.id} run={r} />
             ))}
           </div>
-        </Collapse>
+        </Reveal>
       )}
     </div>
   );
@@ -314,7 +342,7 @@ const VERBS: Record<string, [done: string, busy: string]> = {
 const fileName = (r: ToolRun) => (runPath(r) || 'файл').split(/[\\/]/).pop()!;
 
 /** Действия, которые сворачиваются вместе с файловыми. Документы, картинки и память — всегда своей строкой. */
-const BATCH_KINDS = new Set<ToolKind>(['command', 'output', 'stop', 'list', 'read', 'write', 'edit', 'delete', 'move']);
+const BATCH_KINDS = new Set<ToolKind>(['command', 'output', 'stop', 'list', 'grep', 'read', 'write', 'edit', 'delete', 'move', 'search', 'page']);
 
 /** «Выполнил 17 команд, прочитал 2 файла, изменил 1»: слово «файл» — только у первого файлового действия. */
 function batchTitle(runs: ToolRun[]): string {
@@ -337,6 +365,9 @@ function batchTitle(runs: ToolRun[]): string {
       if (kind === 'output') return 'посмотрел вывод';
       if (kind === 'stop') return `остановил ${plural(list.length, 'процесс', 'процесса', 'процессов')}`;
       if (kind === 'list') return 'посмотрел список файлов';
+      if (kind === 'grep') return 'искал в файлах';
+      if (kind === 'search') return list.length > 1 ? `искал ${plural(list.length, 'раз', 'раза', 'раз')}` : 'искал в интернете';
+      if (kind === 'page') return `прочитал ${plural(new Set(list.map((r) => String(parseArgs(r.arguments).url))).size, 'страницу', 'страницы', 'страниц')}`;
       if (kind === 'delete') return files('удалил', n);
       if (kind === 'move') return files('переименовал', list.length);
       return files(kind === 'read' ? 'прочитал' : kind === 'edit' ? 'изменил' : 'создал', n);
@@ -392,16 +423,16 @@ function BatchRow({ runs }: { runs: ToolRun[] }) {
         </span>
         <span className={'tool-title' + (busy ? ' shimmer' : '')}>{title}</span>
         {!!meta.length && <span className="tool-meta">{meta.join(', ')}</span>}
-        {expandable ? <I.Chevron size={15} className="tool-chevron" /> : <span className="tool-chevron-space" />}
+        {expandable ? <I.Chevron size={16} className="tool-chevron" /> : <span className="tool-chevron-space" />}
       </button>
       {expandable && (
-        <Collapse open={open}>
+        <Reveal open={open}>
           <div className="tool-batch">
             {runs.map((r) => (
               <ToolRow key={r.id} run={r} />
             ))}
           </div>
-        </Collapse>
+        </Reveal>
       )}
     </div>
   );

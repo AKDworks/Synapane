@@ -126,22 +126,70 @@ function startShell(root: string, command: string, cwd: string): ChildProcess {
   return proc;
 }
 
+/**
+ * Модели пишут команды как в Linux, а PowerShell из Windows не знает «a && b» и не запускает такую строку вовсе.
+ * Переводим: b выполняется, только если a удалась. «&&» в кавычках и скобках не трогаем.
+ */
+export function forPowerShell(command: string): string {
+  const c = command.replace(/(^|[;&|{(\n]\s*)mkdir\s+-p(?=\s)/g, '$1mkdir -Force');
+  if (!c.includes('&&') || /@['"]/.test(c)) return c;
+  let out = '';
+  let part = '';
+  let quote = '';
+  let depth = 0;
+  let open = 0;
+  // Потоки и так читаем оба, а «2>&1» портит признак удачи у программ, которые пишут предупреждения
+  const step = () => part.replace(/\s*2>&1\s*$/, '').trim();
+  const close = () => {
+    out += part.trimEnd() + ' } else { $global:LASTEXITCODE = [Math]::Max(1, [int]$LASTEXITCODE) }'.repeat(open);
+    part = '';
+    open = 0;
+  };
+  for (let i = 0; i < c.length; i++) {
+    const ch = c[i];
+    if (ch === '`' && quote !== "'") part += ch + (c[++i] ?? '');
+    else if (quote) {
+      if (ch === quote) quote = '';
+      part += ch;
+    } else if (ch === '"' || ch === "'") part += quote = ch;
+    else if (!depth && c.startsWith('&&', i)) {
+      out += step() + '; if ($?) { ';
+      part = '';
+      open++;
+      for (i++; /\s/.test(c[i + 1] ?? ''); ) i++;
+    } else if (!depth && (ch === ';' || ch === '\n')) {
+      close();
+      out += ch;
+    } else {
+      if ('({'.includes(ch)) depth++;
+      if (')}'.includes(ch)) depth--;
+      part += ch;
+    }
+  }
+  close();
+  return out;
+}
+
 function spawnShell(command: string, cwd: string): ChildProcess {
   if (!WIN) return spawn('sh', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-  // UTF-8 на выходе (иначе русские буквы ломаются), без полосок прогресса; код выхода программы — наружу
+  // Удалась ли команда: код выхода программы, а у команд самого PowerShell — признак $?
   const script =
-    "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8\n" +
-    command +
-    '\nif ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }';
+    forPowerShell(command) +
+    '\n$synapaneOk = $?; if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $synapaneOk) { exit 1 }';
+  // UTF-8 на выходе (иначе русские буквы ломаются), без полосок прогресса.
+  // Команду передаём переменной: через -EncodedCommand Windows отдаёт ошибки разметкой CLIXML, и модель её не понимает
+  const start =
+    "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; " +
+    '$synapaneRun = $env:SYNAPANE_RUN; $env:SYNAPANE_RUN = $null; . ([ScriptBlock]::Create($synapaneRun))';
   return spawn(
     'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', start],
     {
       cwd,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       // Без вопросов «Ok to proceed? (y)» и без цветов — модель всё равно не может ответить
-      env: { ...process.env, CI: '1', npm_config_yes: 'true', FORCE_COLOR: '0', NO_COLOR: '1' },
+      env: { ...process.env, CI: '1', npm_config_yes: 'true', FORCE_COLOR: '0', NO_COLOR: '1', SYNAPANE_RUN: script },
     },
   );
 }

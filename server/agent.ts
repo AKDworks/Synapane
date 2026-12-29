@@ -26,7 +26,7 @@ const MAX_DEPTH = 4;
 const SKIP_DIRS = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', '.next', '.cache', 'dist', 'build']);
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
 const WIN = process.platform === 'win32';
-const norm = (p: string) => (WIN ? p.toLowerCase() : p);
+export const norm = (p: string) => (WIN ? p.toLowerCase() : p);
 
 class ToolError extends Error {}
 
@@ -264,7 +264,7 @@ export function pickFile(start: string | undefined, kind: 'server' | 'model'): P
 // ---------- Пути внутри папки ----------
 
 /** Превращает путь от модели в полный путь внутри root — или объясняет, почему нельзя. */
-async function resolveInside(root: string, rel: unknown, opts: { write?: boolean } = {}): Promise<{ full: string; shown: string }> {
+export async function resolveInside(root: string, rel: unknown, opts: { write?: boolean } = {}): Promise<{ full: string; shown: string }> {
   if (rel === undefined || rel === null || rel === '') rel = '.';
   if (typeof rel !== 'string') throw new ToolError('path должен быть строкой — путь внутри рабочей папки, например "index.html".');
   const r = rel.trim().replace(/\\/g, '/');
@@ -351,12 +351,91 @@ async function listFiles(root: string, a: Args): Promise<ToolResult> {
   return { ok: true, output: `${head}:\n${body}${cut ? `\n…показаны первые ${MAX_LIST}` : ''}`, info: { entries: out.length } };
 }
 
+/** Файлы папки со всеми вложенными, пути через «/». Чужое (node_modules, .git…) и ссылки пропускаем. */
+export async function* walkFiles(dir: string, signal?: AbortSignal, prefix = ''): AsyncGenerator<string> {
+  const items = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  // Сначала файлы самой папки, потом вложенные: ближнее важнее
+  items.sort((x, y) => Number(x.isDirectory()) - Number(y.isDirectory()) || x.name.localeCompare(y.name));
+  for (const it of items) {
+    if (signal?.aborted) return;
+    if (it.isFile()) yield prefix + it.name;
+    else if (it.isDirectory() && !SKIP_DIRS.has(it.name)) yield* walkFiles(path.join(dir, it.name), signal, prefix + it.name + '/');
+  }
+}
+
+const MAX_FOUND = 80;
+const MAX_FOUND_IN_FILE = 10;
+const MAX_FOUND_LINE = 200;
+const SEARCH_MS = 15_000;
+
+/** Поиск текста внутри файлов: без учёта регистра, несколько вариантов через «|». */
+async function searchFiles(root: string, a: Args, ctx: ToolContext): Promise<ToolResult> {
+  const query = String(a.query ?? '').trim();
+  if (!query) throw new ToolError('Нужен query — текст, который ищем.');
+  const { full, shown } = await resolveInside(root, a.path);
+  const st = await fsp.stat(full).catch(() => null);
+  if (!st) throw new ToolError(`«${shown}» нет. Посмотри, что есть в папке (list_files).`);
+  const ext = String(a.ext ?? '').toLowerCase().split(/[,\s]+/).map((x) => x.replace(/^\*?\.?/, '')).filter(Boolean);
+  const words = query.toLowerCase().split('|').map((x) => x.trim()).filter(Boolean);
+  if (!words.length) words.push(query.toLowerCase());
+  const has = (t: string) => {
+    const low = t.toLowerCase();
+    return words.some((w) => low.includes(w));
+  };
+  const until = Date.now() + SEARCH_MS;
+  const names: string[] = [];
+  const out: string[] = [];
+  let found = 0;
+  let files = 0;
+  let cut = false;
+  const prefix = shown === '.' ? '' : shown + '/';
+  const list = st.isFile() ? [''] : walkFiles(full, ctx.signal);
+  for await (const rel of list) {
+    if (ctx.signal?.aborted) break;
+    if (found >= MAX_FOUND || Date.now() > until) {
+      cut = true;
+      break;
+    }
+    const file = rel ? path.join(full, rel) : full;
+    const name = rel ? prefix + rel : shown;
+    if (rel && ext.length && !ext.some((x) => name.toLowerCase().endsWith('.' + x))) continue;
+    if (rel && names.length < 20 && has(path.basename(rel))) names.push(name);
+    const size = (await fsp.stat(file).catch(() => null))?.size ?? 0;
+    if (!size || size > MAX_READ_BYTES) continue;
+    const buf = await fsp.readFile(file).catch(() => null);
+    if (!buf || buf.subarray(0, 8192).includes(0)) continue;
+    const text = buf.toString('utf8');
+    if (!has(text)) continue;
+    files++;
+    let here = 0;
+    for (const [i, line] of text.split('\n').entries()) {
+      if (!has(line)) continue;
+      found++;
+      if (++here > MAX_FOUND_IN_FILE) continue;
+      const one = line.trim();
+      // Длинная строка (сжатый код) — кусок вокруг найденного
+      const at = one.length > MAX_FOUND_LINE ? Math.max(0, Math.min(...words.map((w) => one.toLowerCase().indexOf(w)).filter((x) => x >= 0)) - 60) : 0;
+      out.push(`${name}:${i + 1}: ${at ? '…' : ''}${one.slice(at, at + MAX_FOUND_LINE)}${one.length > at + MAX_FOUND_LINE ? '…' : ''}`);
+    }
+    if (here > MAX_FOUND_IN_FILE) out.push(`${name}: …ещё ${here - MAX_FOUND_IN_FILE}`);
+  }
+  const head = found
+    ? `Найдено: ${found} ${plural(found, 'строка', 'строки', 'строк')} в ${files} ${plural(files, 'файле', 'файлах', 'файлах')}${cut ? ' (показана часть, уточни запрос или папку)' : ''}.`
+    : `Внутри файлов «${query}» не нашлось${cut ? ' (успел посмотреть не все, укажи подпапку)' : ''}.`;
+  return {
+    ok: true,
+    output: [head, ...out, ...(names.length ? ['Подходят по имени: ' + names.join(', ')] : [])].join('\n'),
+    info: { entries: found },
+  };
+}
+
 async function readFile(root: string, a: Args): Promise<ToolResult> {
   const { full, shown } = await resolveInside(root, a.path);
   const text = (await readText(full, shown)).replace(/\r\n/g, '\n');
-  const lines = text.split('\n');
   const total = countLines(text);
-  const from = Math.max(1, Math.floor(Number(a.offset) || 1));
+  // Перевод строки в конце файла — не ещё одна строка
+  const lines = text.split('\n').slice(0, Math.max(1, total));
+  const from = Math.min(Math.max(1, Math.floor(Number(a.offset) || 1)), Math.max(1, total));
   const limit = Math.max(1, Math.floor(Number(a.limit) || total || 1));
   let chunk = lines.slice(from - 1, from - 1 + limit);
   let body = chunk.join('\n');
@@ -379,6 +458,7 @@ async function writeFile(root: string, a: Args, ctx: ToolContext): Promise<ToolR
   const { full, shown } = await resolveInside(root, a.path, { write: true });
   if (shown === '.') throw new ToolError('Нужно имя файла в path.');
   if (typeof a.content !== 'string') throw new ToolError('content должен быть строкой — полный текст файла.');
+  notHidden(a.content);
   if (Buffer.byteLength(a.content) > MAX_WRITE_BYTES) throw new ToolError('Файл слишком большой (больше 512 КБ).');
   const existed = fs.existsSync(full);
   if (existed && (await fsp.stat(full)).isDirectory()) throw new ToolError(`«${shown}» — это папка.`);
@@ -393,10 +473,17 @@ async function writeFile(root: string, a: Args, ctx: ToolContext): Promise<ToolR
   };
 }
 
+/** Старые тексты в истории скрыты пометкой; модель, бывает, присылает саму пометку вместо текста — в файл её не пускаем. */
+function notHidden(text: string) {
+  if (/^\s*\([^()\n]*(?:текст скрыт|скрыто)[^()\n]*\)\s*$/.test(text))
+    throw new ToolError('Это пометка из истории, а не текст файла. Файл не изменён. Прочитай его (read_file) и пришли настоящий текст.');
+}
+
 async function editFile(root: string, a: Args, ctx: ToolContext): Promise<ToolResult> {
   const { full, shown } = await resolveInside(root, a.path, { write: true });
   if (typeof a.old_text !== 'string' || !a.old_text) throw new ToolError('old_text — обязательный кусок текста, который надо заменить.');
   if (typeof a.new_text !== 'string') throw new ToolError('new_text должен быть строкой (может быть пустой).');
+  notHidden(a.new_text);
   const text = await readText(full, shown);
   let oldT = a.old_text;
   let newT = a.new_text;
@@ -521,6 +608,7 @@ const TOOLS: Record<string, (root: string, a: Args, ctx: ToolContext) => Promise
   make_spreadsheet: makeSpreadsheetTool,
   list_files: listFiles,
   read_file: readFile,
+  search_files: searchFiles,
   write_file: writeFile,
   edit_file: editFile,
   delete_file: deleteFile,
@@ -563,9 +651,9 @@ export interface ToolContext {
   signal?: AbortSignal;
 }
 
-const turnDir = (turn: string) => (undoRoot && /^[\w-]{1,100}$/.test(turn) ? path.join(undoRoot, turn) : null);
+export const turnDir = (turn: string) => (undoRoot && /^[\w-]{1,100}$/.test(turn) ? path.join(undoRoot, turn) : null);
 
-async function readManifest(dir: string): Promise<UndoManifest | null> {
+export async function readManifest(dir: string): Promise<UndoManifest | null> {
   try {
     return JSON.parse(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8'));
   } catch {
@@ -630,12 +718,6 @@ export async function undoTurn(turn: string): Promise<{ restored: string[]; fail
   }
   await fsp.rm(dir, { recursive: true, force: true });
   return { restored, failed };
-}
-
-/** Есть ли что откатить для ответа. */
-export async function canUndo(turn: string): Promise<boolean> {
-  const dir = turnDir(turn);
-  return !!dir && !!(await readManifest(dir))?.entries.length;
 }
 
 // ---------- Просмотр сайта из рабочей папки ----------

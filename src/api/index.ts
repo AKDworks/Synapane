@@ -4,10 +4,11 @@
  *  npm run dev:real  — тот же интерфейс, но с настоящей моделью (нужен запущенный помощник: npm run server)
  *  ярлык Synapane    — собранный интерфейс + помощник + модель
  */
-import { mockApi } from './mock';
 import { realApi } from './real';
+import type { SynapaneApi } from './types';
 
-export const api = import.meta.env.VITE_API === 'real' ? realApi : mockApi;
-export const usingMock = api === mockApi;
+export const usingMock = import.meta.env.DEV && import.meta.env.MODE !== 'real';
+/** Заглушка подгружается только при разработке: в собранный Synapane она не попадает. */
+export const api: SynapaneApi = usingMock ? (await import('./mock')).mockApi : realApi;
 export * from './types';
 export { readChunks } from './sse';

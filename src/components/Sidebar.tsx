@@ -1,14 +1,22 @@
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import * as I from '../icons';
-import type { ChatSummary, ProjectSummary } from '../api';
+import type { ChatSummary, NavId, NavLayout, ProjectSummary, Space } from '../api';
+import { DEFAULT_SETTINGS } from '../api/types';
 import { SIDEBAR_MAX, SIDEBAR_MIN } from '../config';
 import { Logo } from './Logo';
-import { Presence, useDismiss } from './Overlays';
+import { Presence, useDismiss, useSlidingThumb } from './Overlays';
 import { checkForUpdate, useUpdate } from '../update';
+import { canHide, navInOrder } from '../nav';
+import { useFadedTitles } from '../fade';
 
-export type View = 'chat' | 'artifacts' | 'images' | 'models';
+export type View = 'chat' | 'artifacts' | 'images' | 'models' | 'spending';
 
 interface Props {
+  /** Открытый режим. */
+  space: Space;
+  onSpace: (s: Space) => void;
+  /** «Продолжить по API» или «Продолжить локально»: копия чата в другом режиме. */
+  onCopy?: (id: string) => void;
   chats: ChatSummary[];
   /** Проекты (рабочие папки) — сверху, каждый со своими чатами. */
   projects: ProjectSummary[];
@@ -41,20 +49,60 @@ interface Props {
   onDelete: (id: string) => void;
   /** Удалить сразу несколько выбранных чатов (App спросит подтверждение). */
   onDeleteMany: (ids: string[]) => void;
+  /** Порядок и скрытые пункты меню. */
+  nav: NavLayout;
+  onHideNav: (id: NavId) => void;
+  /** «Настроить меню»: настройки сразу на нужном месте. */
+  onEditNav: () => void;
   onSettings: () => void;
+  /** Строка ночного режима: он включён или есть что вернуть. */
+  night: string | null;
+  onNight: () => void;
   /** Вышла новая версия: показать её в настройках, там «Обновить» и «Что нового». */
   onUpdateFound: () => void;
   /** Короткое сообщение сверху. */
-  onNotice: (text: string) => void;
+  onNotice: (text: string, kind: 'ok' | 'error') => void;
+}
+
+const SPACES = [
+  { id: 'local', label: 'Локально', icon: I.Local },
+  { id: 'api', label: 'API', icon: I.Cloud },
+] as const;
+
+/** Переключатель режимов; в свёрнутой панели — один значок, нажатие включает другой режим. */
+function SpaceSwitch({ space, collapsed, onSpace }: { space: Space; collapsed: boolean; onSpace: (s: Space) => void }) {
+  const ref = useSlidingThumb<HTMLDivElement>(`${space}${collapsed}`);
+  if (collapsed) {
+    const cur = SPACES.find((s) => s.id === space)!;
+    return (
+      <button className="nav-item space-one" aria-label={`Режим: ${cur.label}`} data-tip="" onClick={() => onSpace(space === 'api' ? 'local' : 'api')}>
+        <span className="nav-icon">
+          <cur.icon size={18} />
+        </span>
+      </button>
+    );
+  }
+  return (
+    <div className="segmented space-switch" role="radiogroup" aria-label="Режим" ref={ref}>
+      {SPACES.map((s) => (
+        <button key={s.id} role="radio" aria-checked={space === s.id} className={space === s.id ? 'on' : ''} onClick={() => onSpace(s.id)}>
+          <s.icon size={16} />
+          {s.label}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 function NavItem({
+  id,
   icon,
   label,
   active,
   badge,
   onClick,
 }: {
+  id?: NavId;
   icon: ReactNode;
   label: string;
   active?: boolean;
@@ -62,7 +110,7 @@ function NavItem({
   onClick: () => void;
 }) {
   return (
-    <button className={'nav-item' + (active ? ' active' : '')} onClick={onClick}>
+    <button className={'nav-item' + (active ? ' active' : '')} data-nav={id} onClick={onClick}>
       <span className="nav-icon">{icon}</span>
       <span className="nav-label">{label}</span>
       {badge && <span className="nav-badge">{badge}</span>}
@@ -71,7 +119,7 @@ function NavItem({
 }
 
 /** Проверить обновление. Нашлось — значок становится оранжевым и открывает настройки, где его можно поставить. */
-function UpdateButton({ onFound, onNotice }: { onFound: () => void; onNotice: (text: string) => void }) {
+function UpdateButton({ onFound, onNotice }: { onFound: () => void; onNotice: (text: string, kind: 'ok' | 'error') => void }) {
   const u = useUpdate();
   const busy = u.phase === 'checking' || u.phase === 'working' || u.phase === 'restarting';
   const found = !!u.info?.newer && !busy;
@@ -79,7 +127,8 @@ function UpdateButton({ onFound, onNotice }: { onFound: () => void; onNotice: (t
     if (found || u.phase === 'working') return onFound();
     const r = await checkForUpdate();
     if (r.info?.newer) onFound();
-    else onNotice(r.error ?? `У вас последняя версия, ${r.info?.current}`);
+    else if (r.error) onNotice(r.error, 'error');
+    else onNotice(`У вас последняя версия, ${r.info?.current}`, 'ok');
   };
   return (
     <button
@@ -88,8 +137,36 @@ function UpdateButton({ onFound, onNotice }: { onFound: () => void; onNotice: (t
       disabled={u.phase === 'checking' || u.phase === 'restarting'}
       onClick={() => void click()}
     >
-      {found ? <I.UpdateReady size={19} /> : <I.Update size={17} />}
+      {found ? <I.UpdateReady size={18} /> : <I.Update size={18} />}
     </button>
+  );
+}
+
+/** Кнопка, у которой открыли меню: края в окне. */
+interface MenuAt {
+  top: number;
+  bottom: number;
+  right: number;
+  /** Меню по правой кнопке мыши стоит у курсора. */
+  left?: number;
+}
+const menuAt = (el: HTMLElement): MenuAt => {
+  const r = el.getBoundingClientRect();
+  return { top: r.top, bottom: r.bottom, right: window.innerWidth - r.right };
+};
+/** Меню строки списка поверх всего окна: иначе его обрезает сворачиваемый список. Снизу не помещается — открывается вверх. */
+function RowMenu({ at, children }: { at: MenuAt; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [up, setUp] = useState(false);
+  useLayoutEffect(() => setUp(at.bottom + 4 + ref.current!.offsetHeight + 8 > window.innerHeight), [at]);
+  return (
+    <div
+      ref={ref}
+      className="menu"
+      style={{ position: 'fixed', ...(at.left === undefined ? { right: at.right } : { left: at.left, right: 'auto' }), ...(up ? { top: 'auto', bottom: window.innerHeight - at.top + 4, transformOrigin: 'bottom right' } : { top: at.bottom + 4 }) }}
+    >
+      {children}
+    </div>
   );
 }
 
@@ -102,6 +179,7 @@ function ChatItem({
   onPin,
   onDownload,
   onAutoTitle,
+  onCopy,
   onDelete,
 }: {
   chat: ChatSummary;
@@ -113,16 +191,15 @@ function ChatItem({
   onPin: () => void;
   onDownload: () => void;
   onAutoTitle: () => void;
+  onCopy?: () => void;
   onDelete: () => void;
 }) {
-  const [menu, setMenu] = useState(false);
-  /** Где показать меню: оно поверх всего окна, иначе сворачиваемый список проекта обрезает его по краям. */
-  const [menuPos, setMenuPos] = useState<{ top: number; right: number } | null>(null);
+  const [menu, setMenu] = useState<MenuAt | null>(null);
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(chat.title);
   const ref = useRef<HTMLDivElement>(null);
 
-  useDismiss(menu, () => setMenu(false), ref);
+  useDismiss(!!menu, () => setMenu(null), ref);
 
   const commit = () => {
     const t = value.trim();
@@ -174,18 +251,17 @@ function ChatItem({
         className="chat-item-more"
         aria-label="Ещё"
         onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setMenuPos({ top: r.bottom + 4, right: window.innerWidth - r.right });
-          setMenu((m) => !m);
+          const at = menuAt(e.currentTarget);
+          setMenu((m) => (m ? null : at));
         }}
       >
         <I.More size={20} />
       </button>
-      <Presence when={menu}>{() => (
-        <div className="menu chat-item-menu" style={menuPos ? { position: 'fixed', top: menuPos.top, right: menuPos.right } : undefined}>
+      <Presence when={menu}>{(at) => (
+        <RowMenu at={at}>
           <button
             onClick={() => {
-              setMenu(false);
+              setMenu(null);
               setValue(chat.title);
               setEditing(true);
             }}
@@ -196,7 +272,7 @@ function ChatItem({
           {chat.kind !== 'images' && (
             <button
               onClick={() => {
-                setMenu(false);
+                setMenu(null);
                 onAutoTitle();
               }}
             >
@@ -205,15 +281,25 @@ function ChatItem({
           )}
           <button
             onClick={() => {
-              setMenu(false);
+              setMenu(null);
               onPin();
             }}
           >
             <I.PushPin size={14} /> {chat.pinned ? 'Открепить' : 'Закрепить'}
           </button>
+          {onCopy && chat.kind !== 'images' && (
+            <button
+              onClick={() => {
+                setMenu(null);
+                onCopy();
+              }}
+            >
+              {chat.space === 'api' ? <I.Local size={14} /> : <I.Cloud size={14} />} {chat.space === 'api' ? 'Продолжить локально' : 'Продолжить по API'}
+            </button>
+          )}
           <button
             onClick={() => {
-              setMenu(false);
+              setMenu(null);
               onDownload();
             }}
           >
@@ -222,13 +308,13 @@ function ChatItem({
           <button
             className="danger"
             onClick={() => {
-              setMenu(false);
+              setMenu(null);
               onDelete();
             }}
           >
             <I.Delete size={14} /> Удалить
           </button>
-        </div>
+        </RowMenu>
       )}</Presence>
     </div>
   );
@@ -259,7 +345,7 @@ function ProjectGroup({
   onDelete: () => void;
 }) {
   const [all, setAll] = useState(false);
-  const [menu, setMenu] = useState<{ top: number; right: number } | null>(null);
+  const [menu, setMenu] = useState<MenuAt | null>(null);
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(project.name);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -301,7 +387,7 @@ function ProjectGroup({
             <I.WorkFolder size={16} className="project-head-icon" />
           )}
           <span className="project-head-name">{project.name}</span>
-          <I.Chevron size={13} className="project-head-chevron" />
+          <I.Chevron size={14} className="project-head-chevron" />
         </button>
         )}
         <div className="project-head-menu" ref={menuRef}>
@@ -309,14 +395,14 @@ function ProjectGroup({
             className={'icon-btn small project-head-btn' + (menu ? ' on' : '')}
             aria-label="Ещё"
             onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              setMenu((m) => (m ? null : { top: r.bottom + 4, right: window.innerWidth - r.right }));
+              const at = menuAt(e.currentTarget);
+              setMenu((m) => (m ? null : at));
             }}
           >
             <I.More size={20} />
           </button>
-          <Presence when={menu}>{(pos) => (
-            <div className="menu" style={{ position: 'fixed', top: pos.top, right: pos.right }}>
+          <Presence when={menu}>{(at) => (
+            <RowMenu at={at}>
               <button
                 onClick={() => {
                   setMenu(null);
@@ -335,11 +421,11 @@ function ProjectGroup({
               >
                 <I.Delete size={14} /> Удалить проект
               </button>
-            </div>
+            </RowMenu>
           )}</Presence>
         </div>
         <button className="icon-btn small project-head-btn" aria-label="Новый чат в проекте" data-tip="" onClick={onNew}>
-          <I.Plus size={15} />
+          <I.Plus size={16} />
         </button>
       </div>
       {/* Плавное сворачивание: высота 0 ↔ своя (grid 0fr ↔ 1fr) */}
@@ -377,7 +463,7 @@ function ChatSection({ title, storeKey, children }: { title: string; storeKey: s
           aria-expanded={!collapsed}
           onClick={toggle}
         >
-          <I.Chevron size={13} />
+          <I.Chevron size={14} />
         </button>
       </div>
       <div className="sidebar-project-collapse" aria-hidden={collapsed}>
@@ -410,6 +496,20 @@ export function Sidebar(p: Props) {
       localStorage.setItem(SECTION_KEY, v ? '0' : '1');
       return !v;
     });
+  // Только что созданный проект должно быть видно, даже если раздел свёрнут
+  const [openedAt] = useState(Date.now);
+  const seen = useRef(new Set<string>());
+  useEffect(() => {
+    const made = p.projects.some((x) => !seen.current.has(x.id) && x.updatedAt > openedAt);
+    p.projects.forEach((x) => seen.current.add(x.id));
+    if (!made) return;
+    localStorage.setItem(SECTION_KEY, '0');
+    setSectionCollapsed(false);
+  }, [p.projects, openedAt]);
+  // Правая кнопка по пункту меню: «Скрыть» и «Настроить меню»
+  const [navMenu, setNavMenu] = useState<{ id: NavId; at: MenuAt } | null>(null);
+  const navRef = useRef<HTMLElement>(null);
+  useDismiss(!!navMenu, () => setNavMenu(null), navRef);
   const [addMenu, setAddMenu] = useState(false);
   const addRef = useRef<HTMLDivElement>(null);
   useDismiss(addMenu, () => setAddMenu(false), addRef);
@@ -421,6 +521,7 @@ export function Sidebar(p: Props) {
     });
   // ---------- Выбор нескольких чатов: Ctrl+клик — по одному, Shift+клик — всё подряд ----------
   const list = useRef<HTMLDivElement>(null);
+  useFadedTitles(list);
   const [picked, setPicked] = useState<string[]>([]);
   /** От какого чата тянется выбор с Shift. */
   const anchor = useRef<string | null>(null);
@@ -465,6 +566,7 @@ export function Sidebar(p: Props) {
       onPin={() => p.onPin(c.id)}
       onDownload={() => p.onDownload(c.id)}
       onAutoTitle={() => p.onAutoTitle(c.id)}
+      onCopy={p.onCopy && (() => p.onCopy!(c.id))}
       onDelete={() => p.onDelete(c.id)}
     />
   );
@@ -508,17 +610,49 @@ export function Sidebar(p: Props) {
         </div>
       </div>
 
-      <nav className="nav">
-        <NavItem icon={<I.Plus size={18} />} label="Новый чат" onClick={p.onNew} />
-        <NavItem icon={<I.Search size={17} />} label="Поиск" onClick={p.onSearch} />
-        <NavItem
-          icon={<I.Artifacts size={17} />}
-          label="Артефакты"
-          active={p.view === 'artifacts'}
-          onClick={() => p.onNavigate('artifacts')}
-        />
-        <NavItem icon={<I.ImageAdd size={17} />} label="Изображения" active={p.view === 'images' && !p.imagesId} onClick={() => p.onNavigate('images')} />
-        <NavItem icon={<I.ModelFile size={17} />} label="Модели" active={p.view === 'models'} onClick={() => p.onNavigate('models')} />
+      <SpaceSwitch space={p.space} collapsed={p.collapsed} onSpace={p.onSpace} />
+
+      <nav
+        className="nav"
+        ref={navRef}
+        onContextMenu={(e) => {
+          const id = (e.target as HTMLElement).closest<HTMLElement>('[data-nav]')?.dataset.nav as NavId | undefined;
+          if (!id) return;
+          e.preventDefault();
+          setNavMenu({ id, at: { top: e.clientY, bottom: e.clientY, right: 0, left: e.clientX } });
+        }}
+      >
+        {navInOrder(p.nav.order, p.space)
+          .filter((n) => !(canHide(n.id) && p.nav.hidden.includes(n.id)))
+          .map(({ id, label, icon }) =>
+            id === 'new' || id === 'search' ? (
+              <NavItem key={id} id={id} icon={icon} label={label} onClick={id === 'new' ? p.onNew : p.onSearch} />
+            ) : (
+              <NavItem key={id} id={id} icon={icon} label={label} active={p.view === id && !(id === 'images' && p.imagesId)} onClick={() => p.onNavigate(id)} />
+            ),
+          )}
+        {navMenu && (
+          <RowMenu at={navMenu.at}>
+            {canHide(navMenu.id) && (
+              <button
+                onClick={() => {
+                  setNavMenu(null);
+                  p.onHideNav(navMenu.id);
+                }}
+              >
+                <I.EyeOff size={16} /> Скрыть
+              </button>
+            )}
+            <button
+              onClick={() => {
+                setNavMenu(null);
+                p.onEditNav();
+              }}
+            >
+              <I.Sliders size={16} /> Настроить меню
+            </button>
+          </RowMenu>
+        )}
       </nav>
 
       <div className="chat-list" ref={list}>
@@ -539,11 +673,11 @@ export function Sidebar(p: Props) {
               aria-expanded={!sectionCollapsed}
               onClick={toggleSection}
             >
-              <I.Chevron size={13} />
+              <I.Chevron size={14} />
             </button>
             <div className="section-head-add" ref={addRef}>
               <button className="icon-btn small" aria-label="Новый проект" data-tip="" onClick={() => setAddMenu((m) => !m)}>
-                <I.Plus size={15} />
+                <I.Plus size={16} />
               </button>
               <Presence when={addMenu}>{() => (
                 <div className="menu">
@@ -569,6 +703,11 @@ export function Sidebar(p: Props) {
           </div>
           <div className="sidebar-project-collapse" aria-hidden={sectionCollapsed}>
             <div className="sidebar-section-body">
+              {!p.projects.length && (
+                <button className="project-first" onClick={p.onNewProjectFromFolder}>
+                  <I.WorkFolder size={16} /> Открыть папку
+                </button>
+              )}
               {p.projects.map((pr) => (
                 <ProjectGroup
                   key={pr.id}
@@ -596,7 +735,11 @@ export function Sidebar(p: Props) {
             {drawings.map(chatItem)}
           </ChatSection>
         )}
-        {p.chats.length === 0 && p.projects.length === 0 && <div className="chat-empty">Здесь появятся ваши чаты</div>}
+        {p.chats.length === 0 && p.projects.length === 0 && (
+          <ChatSection title="Чаты" storeKey="synapane.chatsSectionCollapsed">
+            <div className="chat-empty">Здесь появятся ваши чаты</div>
+          </ChatSection>
+        )}
       </div>
 
       {selected.length > 0 && !p.collapsed && (
@@ -612,7 +755,8 @@ export function Sidebar(p: Props) {
       )}
 
       <div className="sidebar-bottom">
-        <NavItem icon={<I.Settings size={17} />} label="Настройки" onClick={p.onSettings} />
+        {p.night && <NavItem icon={<I.Moon size={18} />} label={p.night} onClick={p.onNight} />}
+        <NavItem icon={<I.Settings size={18} />} label="Настройки" onClick={p.onSettings} />
         <UpdateButton onFound={p.onUpdateFound} onNotice={p.onNotice} />
       </div>
 
@@ -620,7 +764,7 @@ export function Sidebar(p: Props) {
         <div
           className="sidebar-resizer"
           onMouseDown={startResize}
-          onDoubleClick={() => p.onResize(288, true)}
+          onDoubleClick={() => p.onResize(DEFAULT_SETTINGS.ui.sideWidth, true)}
         />
       )}
     </aside>

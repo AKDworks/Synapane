@@ -1,13 +1,35 @@
 /*
- * Значок видеокарты под полем ввода и окно при наведении:
+ * Видеокарта: строка в меню модели (сколько памяти свободно) и окно, которое она открывает:
  * шкала-«заряд» видеопамяти, график нагрузки за минуту, скорость ответа, нагрев и «Освободить».
  */
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as I from '../icons';
 import { api, type GpuInfo } from '../api';
 import { useDismiss } from './Overlays';
 
 const gb = (mb: number) => (mb / 1024).toFixed(1).replace('.', ',');
+
+/** Последние данные: строка и окно открываются сразу, без пустого места. */
+let last: GpuInfo | null = null;
+export const refreshGpu = () => api.getGpu().then((g) => (last = g));
+
+const freeOf = (g: GpuInfo) => Math.max(0, g.totalMb - g.usedMb);
+
+/** Строка «Видеокарта» в меню модели. */
+export function GpuRow({ onOpen }: { onOpen: () => void }) {
+  const [gpu, setGpu] = useState(last);
+  useEffect(() => void refreshGpu().then(setGpu, () => {}), []);
+  if (!gpu) return null;
+  return (
+    <button className="option" onClick={onOpen}>
+      <span className="option-text">
+        <span className="option-title">Видеокарта</span>
+      </span>
+      <span className="option-side">{gb(freeOf(gpu))} ГБ свободно</span>
+      <I.CaretRight size={14} className="option-go" />
+    </button>
+  );
+}
 
 /** График нагрузки: линия и заливка под ней. 0–100 % → высота. */
 function LoadGraph({ load }: { load: number[] }) {
@@ -24,13 +46,17 @@ function LoadGraph({ load }: { load: number[] }) {
   );
 }
 
-export function GpuMeter({
+export function GpuPop({
+  open,
+  onClose,
   tps,
   asleep,
   locked,
   onUnload,
   onWake,
 }: {
+  open: boolean;
+  onClose: () => void;
   /** Скорость последнего (или текущего) ответа, токенов в секунду. */
   tps?: number;
   /** Модель выгружена кнопкой «Освободить». */
@@ -40,25 +66,25 @@ export function GpuMeter({
   onUnload: () => Promise<void>;
   onWake: () => void;
 }) {
-  const [gpu, setGpu] = useState<GpuInfo | null>(null);
-  const [open, setOpen] = useState(false);
+  const [gpu, setGpu] = useState(last);
   const [busy, setBusy] = useState(false);
-  // Окно открывается нажатием (не наведением): мышь, идущая к микрофону, его не задевает
   const ref = useRef<HTMLDivElement>(null);
-  useDismiss(open, () => setOpen(false), ref);
+  useDismiss(open, onClose, ref);
 
-  // Окно открыто — обновляем каждые 2 с (как приходят данные), закрыто — изредка, ради цвета значка
+  // Окно открыто — обновляем каждые 2 с (как приходят данные), закрыто — не спрашиваем
   useEffect(() => {
+    if (!open) return;
     let stop = false;
     let timer: number | undefined;
     const tick = async () => {
       if (!document.hidden) {
-        const g = await api.getGpu();
+        const g = await refreshGpu().catch(() => last);
         if (stop) return;
         setGpu(g);
       }
-      timer = window.setTimeout(tick, open ? 2000 : 10_000);
+      timer = window.setTimeout(tick, 2000);
     };
+    setGpu(last);
     tick();
     return () => {
       stop = true;
@@ -67,91 +93,76 @@ export function GpuMeter({
   }, [open, asleep]);
 
   if (!gpu) return null;
-  const free = Math.max(0, gpu.totalMb - gpu.usedMb);
   const model = asleep ? 0 : (gpu.modelMb ?? 0);
   const other = Math.max(0, gpu.usedMb - model);
   const pct = (mb: number) => `${Math.min(100, (mb / gpu.totalMb) * 100)}%`;
-  const level = gpu.usedMb > gpu.totalMb * 0.95 ? 'danger' : gpu.usedMb > gpu.totalMb * 0.85 ? 'warn' : '';
 
   const release = async () => {
     setBusy(true);
     try {
       await onUnload();
-      setGpu(await api.getGpu());
+      setGpu(await refreshGpu());
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div
-      ref={ref}
-      className={'gpu-meter ' + level + (open ? ' open' : '')}
-      tabIndex={0}
-      role="button"
-      aria-expanded={open}
-      aria-label={`Видеокарта: свободно ${gb(free)} ГБ из ${Math.round(gpu.totalMb / 1024)}`}
-      data-tip=""
-      onClick={(e: MouseEvent) => !(e.target as HTMLElement).closest('.gpu-pop') && setOpen((o) => !o)}
-      onKeyDown={(e: KeyboardEvent) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), setOpen((o) => !o))}
-    >
-      <I.Gpu size={18} />
-      <div className="gpu-pop">
-        <div className="gpu-scale" aria-hidden="true">
-          {model > 0 && <div className="gpu-seg model" style={{ height: pct(model) }} />}
-          {other > 0 && <div className="gpu-seg other" style={{ height: pct(other) }} />}
+    <div ref={ref} className={'gpu-pop' + (open ? ' open' : '')} role="dialog" aria-label="Видеокарта">
+      <div className="gpu-scale" aria-hidden="true">
+        {model > 0 && <div className="gpu-seg model" style={{ height: pct(model) }} />}
+        {other > 0 && <div className="gpu-seg other" style={{ height: pct(other) }} />}
+      </div>
+      <div className="gpu-main">
+        <div className="gpu-free">
+          <span className="gpu-big">{gb(freeOf(gpu))} ГБ</span>
+          <span className="gpu-sub">свободно из {Math.round(gpu.totalMb / 1024)}</span>
         </div>
-        <div className="gpu-main">
-          <div className="gpu-free">
-            <span className="gpu-big">{gb(free)} ГБ</span>
-            <span className="gpu-sub">свободно из {Math.round(gpu.totalMb / 1024)}</span>
-          </div>
-          <div className="gpu-legend">
-            {asleep ? (
-              <span>Модель выгружена</span>
-            ) : gpu.onCpu ? (
-              <span>Модель на процессоре</span>
-            ) : (
-              model > 0 && (
-                <span>
-                  <i className="model" />
-                  Модель {gb(model)}
-                </span>
-              )
+        <div className="gpu-legend">
+          {asleep ? (
+            <span>Модель выгружена</span>
+          ) : gpu.onCpu ? (
+            <span>Модель на процессоре</span>
+          ) : (
+            model > 0 && (
+              <span>
+                <i className="model" />
+                Модель {gb(model)}
+              </span>
+            )
+          )}
+          <span>
+            <i className="other" />
+            {model > 0 ? 'Другие' : 'Занято'} {gb(other)}
+          </span>
+        </div>
+        <LoadGraph load={gpu.load} />
+        <div className="gpu-foot">
+          <div className="gpu-stats">
+            {!asleep && tps !== undefined && (
+              <div>
+                <span className="gpu-num">{tps.toFixed(1).replace('.', ',')}</span>
+                <span className="gpu-sub">ток/с</span>
+              </div>
             )}
-            <span>
-              <i className="other" />
-              {model > 0 ? 'Другие' : 'Занято'} {gb(other)}
-            </span>
-          </div>
-          <LoadGraph load={gpu.load} />
-          <div className="gpu-foot">
-            <div className="gpu-stats">
-              {!asleep && tps !== undefined && (
-                <div>
-                  <span className="gpu-num">{tps.toFixed(1).replace('.', ',')}</span>
-                  <span className="gpu-sub">ток/с</span>
-                </div>
-              )}
-              {gpu.temperature !== undefined && (
-                <div>
-                  <span className="gpu-num">{gpu.temperature} °C</span>
-                  <span className="gpu-sub">нагрев</span>
-                </div>
-              )}
-            </div>
-            {asleep ? (
-              <button className="btn small" onClick={onWake}>
-                <I.Power size={13} />
-                Загрузить
-              </button>
-            ) : (
-              <button className="btn small" disabled={busy || locked} onClick={release}>
-                <I.Power size={13} />
-                {busy ? 'Освобождаю…' : 'Освободить'}
-              </button>
+            {gpu.temperature !== undefined && (
+              <div>
+                <span className="gpu-num">{gpu.temperature} °C</span>
+                <span className="gpu-sub">нагрев</span>
+              </div>
             )}
           </div>
+          {asleep ? (
+            <button className="btn small" onClick={onWake}>
+              <I.Power size={14} />
+              Загрузить
+            </button>
+          ) : (
+            <button className="btn small" disabled={busy || locked} onClick={release}>
+              <I.Power size={14} />
+              {busy ? 'Освобождаю…' : 'Освободить'}
+            </button>
+          )}
         </div>
       </div>
     </div>

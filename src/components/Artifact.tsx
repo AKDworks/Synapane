@@ -2,8 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type MouseEvent
 import * as I from '../icons';
 import { buildSrcDoc, downloadArtifact, LANG_LABEL, type Artifact } from '../artifacts';
 import { copyText, updateStick } from '../utils';
-import { Presence, useDismiss, useSlidingThumb } from './Overlays';
-import type { ChatResult } from './Activity';
+import { useSlidingThumb } from './Overlays';
 import { CHAT_MIN, PANEL_MIN, PANEL_SNAP } from '../config';
 
 // ---------- Связь карточек в чате с панелью ----------
@@ -77,7 +76,7 @@ export function ArtifactCard({ artifact, messageId }: { artifact: Artifact; mess
         onClick={() => (failed ? askFull() : open({ messageId, start: artifact.start }))}
       >
         <span className="artifact-card-icon">
-          {building ? <span className="spinner" /> : failed ? <I.Info size={18} /> : isEdit ? <I.Rename size={17} /> : <I.Artifacts size={18} />}
+          {building ? <span className="spinner" /> : failed ? <I.Info size={18} /> : isEdit ? <I.Rename size={18} /> : <I.Artifacts size={18} />}
         </span>
         <span className="artifact-card-text">
           <span className="artifact-card-title">{artifact.title}</span>
@@ -126,24 +125,23 @@ export interface PaneTabInfo {
 
 /**
  * Правая панель как маленький браузер: вкладки сверху, под ними строка с адресом.
- * Каждый открытый результат — своя вкладка; «+» открывает любой результат чата.
+ * Каждый открытый результат — своя вкладка; «+» открывает стартовый экран со списком всего, что можно открыть.
  */
 export function SidePanel({
   tabs,
   active,
-  results,
   width,
   full,
   sideWidth,
   closing,
   onPick,
   onCloseTab,
+  onAdd,
   onResize,
   children,
 }: {
   tabs: PaneTabInfo[];
   active: string | null;
-  results: ChatResult[];
   width: number;
   /** Панель на всю ширину, чат спрятан. */
   full: boolean;
@@ -153,6 +151,8 @@ export function SidePanel({
   closing?: boolean;
   onPick: (id: string) => void;
   onCloseTab: (id: string) => void;
+  /** «+»: стартовый экран. */
+  onAdd: () => void;
   onResize: (w: number, full: boolean) => void;
   children: ReactNode;
 }) {
@@ -173,9 +173,6 @@ export function SidePanel({
   const avail = winW - sideWidth;
   const maxW = Math.max(PANEL_MIN, avail - CHAT_MIN);
   const shown = full ? avail : Math.min(width, maxW);
-  const [addOpen, setAddOpen] = useState(false);
-  const addRef = useRef<HTMLDivElement>(null);
-  useDismiss(addOpen, () => setAddOpen(false), addRef);
 
   const startResize = (e: ReactMouseEvent) => {
     e.preventDefault();
@@ -208,6 +205,18 @@ export function SidePanel({
     window.addEventListener('mouseup', up);
   };
 
+  /** Закрытые вкладки: сначала сжимаются, потом исчезают. Последняя закрывается вместе с панелью. */
+  const [leaving, setLeaving] = useState<string[]>([]);
+  const close = (id: string) => {
+    if (leaving.includes(id)) return;
+    if (tabs.length - leaving.length <= 1) return onCloseTab(id);
+    setLeaving((l) => [...l, id]);
+    window.setTimeout(() => {
+      setLeaving((l) => l.filter((x) => x !== id));
+      onCloseTab(id);
+    }, 120);
+  };
+
   return (
     <aside className={'artifact-panel' + (resizing ? ' resizing' : '') + (closing ? ' closing' : '') + (full ? ' full' : '') + (snap ? ' snap' : '')} style={{ width: shown }}>
       <div className="artifact-resizer" onMouseDown={startResize} />
@@ -217,14 +226,14 @@ export function SidePanel({
           {tabs.map((t) => (
             <div
               key={t.id}
-              className={'pane-tab' + (t.id === active ? ' on' : '')}
+              className={'pane-tab' + (t.id === active ? ' on' : '') + (leaving.includes(t.id) ? ' leaving' : '')}
               role="tab"
               tabIndex={0}
               aria-selected={t.id === active}
               onClick={() => onPick(t.id)}
               onKeyDown={(e) => e.key === 'Enter' && onPick(t.id)}
               // Средняя кнопка мыши закрывает вкладку, как в браузере
-              onAuxClick={(e) => e.button === 1 && onCloseTab(t.id)}
+              onAuxClick={(e) => e.button === 1 && close(t.id)}
             >
               <span className="pane-tab-icon">{t.icon}</span>
               <span className={'pane-tab-title' + (t.busy ? ' shimmer' : '')}>{t.title}</span>
@@ -233,39 +242,16 @@ export function SidePanel({
                 aria-label="Закрыть вкладку"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onCloseTab(t.id);
+                  close(t.id);
                 }}
               >
                 <I.Close size={12} />
               </button>
             </div>
           ))}
-          <div className="pane-add" ref={addRef}>
-            <button className={'icon-btn small' + (addOpen ? ' on' : '')} aria-label="Открыть результат" data-tip="" aria-expanded={addOpen} onClick={() => setAddOpen((o) => !o)}>
-              <I.Plus size={15} />
-            </button>
-            <Presence when={addOpen}>
-              {() => (
-                <div className="menu pane-add-menu">
-                  <div className="menu-label">Результаты чата</div>
-                  {results.length === 0 && <div className="activity-empty">Пока ничего нет</div>}
-                  {results.map((r) => (
-                    <button
-                      key={r.id}
-                      onClick={() => {
-                        setAddOpen(false);
-                        r.open();
-                      }}
-                    >
-                      {r.icon}
-                      <span className="activity-name">{r.title}</span>
-                      {r.meta && <span className="activity-meta">{r.meta}</span>}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </Presence>
-          </div>
+          <button className="icon-btn pane-add" aria-label="Новая вкладка" data-tip="" onClick={onAdd}>
+            <I.Plus size={16} />
+          </button>
         </div>
         {children}
       </div>
@@ -273,8 +259,31 @@ export function SidePanel({
   );
 }
 
+/** «Обновить» и «Перезапустить» в строке под вкладками. */
+/** Стрелка делает полный оборот на каждое нажатие, а пока busy — крутится дальше. */
+export function RefreshButton({ label = 'Обновить', disabled, busy, large, onClick }: { label?: string; disabled?: boolean; busy?: boolean; large?: boolean; onClick: () => void }) {
+  const [turning, setTurning] = useState(false);
+  return (
+    <button
+      className={'icon-btn' + (large ? '' : ' small')}
+      aria-label={label}
+      data-tip=""
+      disabled={disabled}
+      onClick={() => {
+        if (busy) return;
+        setTurning(true);
+        onClick();
+      }}
+    >
+      <span className={'refresh-icon' + (turning ? ' turning' : '')} onAnimationIteration={() => !busy && setTurning(false)}>
+        <I.Retry size={16} />
+      </span>
+    </button>
+  );
+}
+
 /** Строка под вкладками: кнопки слева, адрес посередине, действия справа. */
-export function PaneBar({ left, address, busy, right }: { left?: ReactNode; address: string; busy?: boolean; right?: ReactNode }) {
+export function PaneBar({ left, address, busy, right }: { left?: ReactNode; address: ReactNode; busy?: boolean; right?: ReactNode }) {
   return (
     <div className="pane-bar">
       {left && <div className="pane-bar-group">{left}</div>}
@@ -342,14 +351,12 @@ export function ArtifactView({
         left={
           <>
             <button className="icon-btn small" aria-label="Предыдущая версия" data-tip="" disabled={!many || v <= 1} onClick={() => onSwitch(versions[v - 2].key)}>
-              <I.Back size={15} />
+              <I.Back size={16} />
             </button>
             <button className="icon-btn small" aria-label="Следующая версия" data-tip="" disabled={!many || v >= versions.length} onClick={() => onSwitch(versions[v].key)}>
-              <I.Forward size={15} />
+              <I.Forward size={16} />
             </button>
-            <button className="icon-btn small" aria-label="Перезапустить" data-tip="" disabled={tab !== 'preview'} onClick={() => setReload((n) => n + 1)}>
-              <I.Retry size={15} />
-            </button>
+            <RefreshButton label="Перезапустить" disabled={tab !== 'preview'} onClick={() => setReload((n) => n + 1)} />
           </>
         }
         right={
@@ -371,10 +378,10 @@ export function ArtifactView({
                 setTimeout(() => setCopied(false), 1500);
               }}
             >
-              {copied ? <I.Check size={15} /> : <I.Copy size={15} />}
+              {copied ? <I.Check size={16} /> : <I.Copy size={16} />}
             </button>
             <button className="icon-btn small" aria-label="Скачать файл" data-tip="" disabled={!artifact.closed} onClick={() => downloadArtifact(artifact)}>
-              <I.Download size={15} />
+              <I.Download size={16} />
             </button>
           </>
         }
@@ -405,14 +412,10 @@ export function SiteView({ url, title }: { url: string; title: string }) {
     <>
       <PaneBar
         address={absolute}
-        left={
-          <button className="icon-btn small" aria-label="Обновить" data-tip="" onClick={() => setReload((n) => n + 1)}>
-            <I.Retry size={15} />
-          </button>
-        }
+        left={<RefreshButton onClick={() => setReload((n) => n + 1)} />}
         right={
           <button className="icon-btn small" aria-label="Открыть в браузере" data-tip="" onClick={() => window.open(absolute, '_blank', 'noopener')}>
-            <I.External size={15} />
+            <I.External size={16} />
           </button>
         }
       />

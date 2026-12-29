@@ -19,7 +19,7 @@
       // Тема до загрузки приложения, чтобы светлая не мигала тёмной
       try {
         var t = localStorage.getItem('synapane.theme');
-        if (t === 'light' || t === 'dark' || t === 'black') document.documentElement.dataset.theme = t;
+        if (t) document.documentElement.dataset.theme = t;
       } catch (e) {}
     </script>
   </head>

@@ -18,7 +18,9 @@ export async function* readChunks(stream: ReadableStream<Uint8Array>): AsyncGene
           if (!line.startsWith('data:')) continue;
           const data = line.slice(5).trim();
           if (data === '[DONE]') return;
-          yield JSON.parse(data) as ChatCompletionChunk;
+          const chunk = JSON.parse(data) as ChatCompletionChunk;
+          if (chunk.error) throw new Error(chunk.error.message);
+          yield chunk;
         }
       }
     }

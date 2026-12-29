@@ -1,0 +1,295 @@
+/*
+ * Дополнительные темы. Палитры известных тем для редакторов кода, подогнанные под Synapane.
+ * Здесь только цвета; всё остальное берётся из theme.css.
+ */
+[data-theme='onedark'],
+[data-theme='dracula'],
+[data-theme='nord'],
+[data-theme='tokyo'],
+[data-theme='catppuccin'],
+[data-theme='gruvbox'],
+[data-theme='rosepine'],
+[data-theme='solarized'],
+[data-theme='dawn'] {
+  --bg-hover: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  --bg-active: color-mix(in srgb, var(--text-primary) 11%, transparent);
+  --bg-elevated: var(--bg-composer);
+  --border: color-mix(in srgb, var(--text-primary) 13%, transparent);
+  --border-strong: color-mix(in srgb, var(--text-primary) 22%, transparent);
+  --border-focus: color-mix(in srgb, var(--text-primary) 34%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 14%, transparent);
+  --voice-soft: color-mix(in srgb, var(--voice) 16%, transparent);
+  --ctx-messages: var(--accent);
+  --gpu-other: var(--text-faint);
+}
+
+/* One Dark */
+[data-theme='onedark'] {
+  --bg-app: #282c34;
+  --bg-sidebar: #21252b;
+  --bg-composer: #30353f;
+  --bg-user-msg: #1e2127;
+  --bg-code: #21252b;
+  --bg-code-header: #2b3039;
+  --text-primary: #dfe2e8;
+  --text-secondary: #bcc2cd;
+  --text-muted: #9aa2b1;
+  --text-faint: #717a89;
+  --accent: #61afef;
+  --text-on-accent: #14202c;
+  --danger: #ea7a84;
+  --success: #98c379;
+  --voice: #56b6c2;
+  --hl-keyword: #c678dd;
+  --hl-string: #98c379;
+  --hl-number: #d19a66;
+  --hl-comment: #7f8797;
+  --hl-function: #61afef;
+  --hl-type: #e5c07b;
+  --hl-variable: #e8818a;
+  --hl-punct: #abb2bf;
+  color-scheme: dark;
+}
+
+/* Dracula */
+[data-theme='dracula'] {
+  --bg-app: #282a36;
+  --bg-sidebar: #21222c;
+  --bg-composer: #343746;
+  --bg-user-msg: #1c1d26;
+  --bg-code: #21222c;
+  --bg-code-header: #2e303e;
+  --text-primary: #f8f8f2;
+  --text-secondary: #d3d4df;
+  --text-muted: #a9aec8;
+  --text-faint: #7a82a6;
+  --accent: #bd93f9;
+  --text-on-accent: #21222c;
+  --danger: #ff7272;
+  --success: #50fa7b;
+  --voice: #8be9fd;
+  --hl-keyword: #ff79c6;
+  --hl-string: #f1fa8c;
+  --hl-number: #bd93f9;
+  --hl-comment: #8791bd;
+  --hl-function: #50fa7b;
+  --hl-type: #8be9fd;
+  --hl-variable: #ffb86c;
+  --hl-punct: #d5d6df;
+  color-scheme: dark;
+}
+
+/* Nord */
+[data-theme='nord'] {
+  --bg-app: #2e3440;
+  --bg-sidebar: #282d38;
+  --bg-composer: #3b4252;
+  --bg-user-msg: #232831;
+  --bg-code: #272c36;
+  --bg-code-header: #343b49;
+  --text-primary: #eceff4;
+  --text-secondary: #d3dae6;
+  --text-muted: #abb6c9;
+  --text-faint: #7f8ba1;
+  --accent: #88c0d0;
+  --text-on-accent: #232831;
+  --danger: #e4929b;
+  --success: #a3be8c;
+  --voice: #81a1c1;
+  --hl-keyword: #81a1c1;
+  --hl-string: #a3be8c;
+  --hl-number: #c69bc0;
+  --hl-comment: #8c98b0;
+  --hl-function: #88c0d0;
+  --hl-type: #8fbcbb;
+  --hl-variable: #d8dee9;
+  --hl-punct: #b9c3d3;
+  color-scheme: dark;
+}
+
+/* Tokyo Night */
+[data-theme='tokyo'] {
+  --bg-app: #1a1b26;
+  --bg-sidebar: #16161e;
+  --bg-composer: #24283b;
+  --bg-user-msg: #11121a;
+  --bg-code: #16161e;
+  --bg-code-header: #20222f;
+  --text-primary: #d0d8f8;
+  --text-secondary: #a9b1d6;
+  --text-muted: #868eb5;
+  --text-faint: #5f6790;
+  --accent: #7aa2f7;
+  --text-on-accent: #16161e;
+  --danger: #f7768e;
+  --success: #9ece6a;
+  --voice: #7dcfff;
+  --hl-keyword: #bb9af7;
+  --hl-string: #9ece6a;
+  --hl-number: #ff9e64;
+  --hl-comment: #7580ae;
+  --hl-function: #7aa2f7;
+  --hl-type: #2ac3de;
+  --hl-variable: #c0caf5;
+  --hl-punct: #89ddff;
+  color-scheme: dark;
+}
+
+/* Catppuccin */
+[data-theme='catppuccin'] {
+  --bg-app: #1e1e2e;
+  --bg-sidebar: #181825;
+  --bg-composer: #2a2b3d;
+  --bg-user-msg: #11111b;
+  --bg-code: #181825;
+  --bg-code-header: #242536;
+  --text-primary: #cdd6f4;
+  --text-secondary: #bac2de;
+  --text-muted: #979db8;
+  --text-faint: #6e738d;
+  --accent: #cba6f7;
+  --text-on-accent: #1e1e2e;
+  --danger: #f38ba8;
+  --success: #a6e3a1;
+  --voice: #89b4fa;
+  --hl-keyword: #cba6f7;
+  --hl-string: #a6e3a1;
+  --hl-number: #fab387;
+  --hl-comment: #7f849c;
+  --hl-function: #89b4fa;
+  --hl-type: #f9e2af;
+  --hl-variable: #f5c2e7;
+  --hl-punct: #9399b2;
+  color-scheme: dark;
+}
+
+/* Gruvbox */
+[data-theme='gruvbox'] {
+  --bg-app: #282828;
+  --bg-sidebar: #1f2122;
+  --bg-composer: #34312f;
+  --bg-user-msg: #1b1d1e;
+  --bg-code: #1d2021;
+  --bg-code-header: #2d2a28;
+  --text-primary: #ebdbb2;
+  --text-secondary: #d5c4a1;
+  --text-muted: #aa9b86;
+  --text-faint: #7f7467;
+  --accent: #d9a02c;
+  --text-on-accent: #1d2021;
+  --danger: #fb6a57;
+  --success: #b8bb26;
+  --voice: #83a598;
+  --hl-keyword: #fb6a57;
+  --hl-string: #b8bb26;
+  --hl-number: #d3869b;
+  --hl-comment: #928374;
+  --hl-function: #8ec07c;
+  --hl-type: #fabd2f;
+  --hl-variable: #83a598;
+  --hl-punct: #a89984;
+  color-scheme: dark;
+}
+
+/* Rosé Pine */
+[data-theme='rosepine'] {
+  --bg-app: #191724;
+  --bg-sidebar: #14121d;
+  --bg-composer: #26233a;
+  --bg-user-msg: #0f0d17;
+  --bg-code: #14121d;
+  --bg-code-header: #211e31;
+  --text-primary: #e0def4;
+  --text-secondary: #c4c1dc;
+  --text-muted: #9793b3;
+  --text-faint: #6e6a86;
+  --accent: #ebbcba;
+  --text-on-accent: #191724;
+  --danger: #eb6f92;
+  --success: #9ccfd8;
+  --voice: #c4a7e7;
+  --hl-keyword: #62a9c4;
+  --hl-string: #f6c177;
+  --hl-number: #ebbcba;
+  --hl-comment: #7d789a;
+  --hl-function: #ea9a97;
+  --hl-type: #9ccfd8;
+  --hl-variable: #e0def4;
+  --hl-punct: #908caa;
+  color-scheme: dark;
+}
+
+/* Solarized */
+[data-theme='solarized'] {
+  --bg-app: #fdf6e3;
+  --bg-sidebar: #f5eedb;
+  --bg-composer: #fffcf3;
+  --bg-user-msg: #eee7d3;
+  --bg-code: #f5eedb;
+  --bg-code-header: #ece4cf;
+  --text-primary: #17404b;
+  --text-secondary: #41585f;
+  --text-muted: #576a70;
+  --text-faint: #8b9999;
+  --accent: #1c73b0;
+  --text-on-accent: #ffffff;
+  --danger: #cc2b27;
+  --success: #5f6d00;
+  --voice: #5b62b5;
+  --hl-keyword: #647200;
+  --hl-string: #1a7a73;
+  --hl-number: #c02c78;
+  --hl-comment: #7d8c8c;
+  --hl-function: #1c73b0;
+  --hl-type: #8a6800;
+  --hl-variable: #b8430f;
+  --hl-punct: #586e75;
+  --knob: #ffffff;
+  --bg-overlay: rgba(20, 20, 19, 0.32);
+  --shadow-composer: 0 4px 20px rgba(31, 30, 29, 0.07);
+  --shadow-menu: 0 8px 28px rgba(31, 30, 29, 0.14);
+  --ctx-rules: #6f63c9;
+  --ctx-profile: #2f9a80;
+  --ctx-memory: #c48a2c;
+  --ctx-summary: #a85d96;
+  --ctx-attachments: #3f80c9;
+  color-scheme: light;
+}
+
+/* Rosé Pine Dawn */
+[data-theme='dawn'] {
+  --bg-app: #faf4ed;
+  --bg-sidebar: #f3eae2;
+  --bg-composer: #fffcf8;
+  --bg-user-msg: #eee3d9;
+  --bg-code: #f4ebe3;
+  --bg-code-header: #ebdfd5;
+  --text-primary: #423e5c;
+  --text-secondary: #56526f;
+  --text-muted: #645f7e;
+  --text-faint: #9893a5;
+  --accent: #a85870;
+  --text-on-accent: #ffffff;
+  --danger: #b02f4d;
+  --success: #2f7462;
+  --voice: #2f7280;
+  --hl-keyword: #286983;
+  --hl-string: #9c5d0c;
+  --hl-number: #a05268;
+  --hl-comment: #87829a;
+  --hl-function: #a34f33;
+  --hl-type: #34727d;
+  --hl-variable: #575279;
+  --hl-punct: #6d6988;
+  --knob: #ffffff;
+  --bg-overlay: rgba(20, 20, 19, 0.32);
+  --shadow-composer: 0 4px 20px rgba(31, 30, 29, 0.07);
+  --shadow-menu: 0 8px 28px rgba(31, 30, 29, 0.14);
+  --ctx-rules: #6f63c9;
+  --ctx-profile: #2f9a80;
+  --ctx-memory: #c48a2c;
+  --ctx-summary: #a85d96;
+  --ctx-attachments: #3f80c9;
+  color-scheme: light;
+}

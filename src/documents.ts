@@ -9,15 +9,32 @@ const MAX_PDF_PAGES = 300;
 const SCAN_PAGES = 4;
 
 export const isPdf = (f: File) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
-export const isDocx = (f: File) => /\.docx$/i.test(f.name);
+/** Файлы, у которых кроме текста есть вид: их храним целиком и показываем справа. */
+export const DOC_FILE = /\.(pdf|docx|xlsx|pptx)$/i;
+export const isDocFile = (f: File) => isPdf(f) || DOC_FILE.test(f.name);
+
+/** Текст или картинки из документа. null — файл не читается. */
+export async function readDocFile(f: File): Promise<{ text: string } | { images: string[] } | null> {
+  if (isPdf(f)) return readPdf(f);
+  let text: string | null;
+  if (/\.docx$/i.test(f.name)) text = await readDocx(f);
+  else {
+    const office = await import('./office');
+    text = await (/\.xlsx$/i.test(f.name) ? office.readXlsxText : office.readPptxText)(await f.arrayBuffer());
+  }
+  return text === null ? null : { text };
+}
+
+/** Открыть PDF. pdf.js тяжёлый — грузим, только когда он понадобился. */
+export async function openPdf(data: ArrayBuffer) {
+  const pdfjs = await import('pdfjs-dist');
+  pdfjs.GlobalWorkerOptions.workerSrc = (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default;
+  return pdfjs.getDocument({ data: new Uint8Array(data) });
+}
 
 /** Текст PDF по страницам; если текста нет (скан) — картинки первых страниц. */
 export async function readPdf(file: File): Promise<{ text: string } | { images: string[] }> {
-  // pdf.js тяжёлый — грузим, только когда прикрепили PDF
-  const pdfjs = await import('pdfjs-dist');
-  const worker = (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default;
-  pdfjs.GlobalWorkerOptions.workerSrc = worker;
-  const task = pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) });
+  const task = await openPdf(await file.arrayBuffer());
   const doc = await task.promise;
   try {
     const pages: string[] = [];
@@ -58,7 +75,7 @@ export async function readPdf(file: File): Promise<{ text: string } | { images: 
 // ---------- Word .docx: это zip-архив, текст — в word/document.xml ----------
 
 /** Достаёт один файл из zip (без сторонних библиотек: распаковку делает сам браузер). */
-async function unzipEntry(buf: ArrayBuffer, name: string): Promise<Uint8Array | null> {
+export async function unzipEntry(buf: ArrayBuffer, name: string): Promise<Uint8Array | null> {
   const v = new DataView(buf);
   // Конец центрального каталога — ищем с конца
   let eocd = -1;

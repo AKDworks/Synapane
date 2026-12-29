@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import * as I from '../icons';
 import { api, MAX_EDIT_IMAGES, type GalleryImage, type ImageJob, type ImageModel, type ImageShape, type StoredChat, type StoredMessage } from '../api';
-import { makeTitle, prepareEdit, uid, type EditSource } from '../utils';
+import { copyImage, makeTitle, prepareEdit, uid, type EditSource } from '../utils';
 import { IMAGE_STYLES, type ImageStyle } from '../imageStyles';
 import { DrawingCard, imageBox } from './ImageDrawing';
 import { Lightbox, Presence, useSlidingThumb } from './Overlays';
 import { gb, useDownloads } from './SetupWizard';
+import { CopyButton } from './Message';
 import { ModelLogo } from './ModelLogo';
 import { askNotify, notify } from '../notify';
 import { Chip, Option, useDictation, VoiceMic, Waveform } from './Composer';
@@ -126,7 +127,12 @@ function fromChat(c: StoredChat): Thread {
  * Страница «Изображения» — как стартовый экран чата: «Что нарисуем?», поле ввода, ряд стилей
  * и ниже ваши изображения ровной сеткой. Модель чата на время рисования выгружается, если нужно.
  */
+/** Описание, которое ждёт, пока на странице «Модели» качают переводчик. */
+let kept = '';
+
 export function ImagesPage({
+  translator,
+  onOpenTranslators,
   model,
   onModel,
   attachRef,
@@ -146,6 +152,9 @@ export function ImagesPage({
   /** Сюда окно отдаёт картинки, которые перетащили или вставили, пока открыта эта страница. */
   attachRef: RefObject<((f: File[]) => void) | null>;
   onOpenModels: () => void;
+  /** Выбранная модель перевода; null — ещё не скачана. */
+  translator: string | null;
+  onOpenTranslators: () => void;
   /** Открыть этот чат рисования (нажали на него в истории слева). */
   open: StoredChat | null;
   /** Чат сохранён — список слева надо обновить. */
@@ -161,7 +170,8 @@ export function ImagesPage({
   onVoiceError: (text: string) => void;
 }) {
   const [list, setList] = useState<GalleryImage[] | null>(null);
-  const [text, setText] = useState('');
+  const [text, setText] = useState(kept);
+  useEffect(() => void (kept = ''), []);
   const [style, setStyle] = useState<ImageStyle | null>(null);
   const [current, setCurrent] = useState<Thread | null>(saved);
   const thread = current?.turns ?? [];
@@ -219,6 +229,31 @@ export function ImagesPage({
   }, onVoiceError);
   const dictating = dict.state !== 'idle';
 
+  // ---------- Перевод описания ----------
+  const [translating, setTranslating] = useState(false);
+  /** Последний перевод: пока его не правили, русский текст можно вернуть. */
+  const [before, setBefore] = useState<{ ru: string; en: string } | null>(null);
+  const russian = /[а-яё]/i.test(text);
+  const undo = !!text && before?.en === text;
+  const toEnglish = async () => {
+    if (!translator) {
+      // Переводчик ещё не скачан: открываем его в «Моделях», текст дождётся
+      kept = text;
+      return onOpenTranslators();
+    }
+    setTranslating(true);
+    try {
+      const en = await api.translate(text);
+      setBefore({ ru: text, en });
+      setText(en);
+      requestAnimationFrame(() => box.current?.focus());
+    } catch (e) {
+      onVoiceError((e as Error).message);
+    } finally {
+      setTranslating(false);
+    }
+  };
+
   // ---------- Правка готовой картинки ----------
   /** Картинки для правки по порядку: первая — основная, из остальных можно взять человека или предмет. */
   const [sources, setSources] = useState<EditSource[]>([]);
@@ -237,6 +272,7 @@ export function ImagesPage({
   const attach = async (files: File[]) => {
     try {
       const next = await Promise.all(files.slice(0, MAX_EDIT_IMAGES).map(prepareEdit));
+      auto.current = null;
       if (sources.length + files.length > MAX_EDIT_IMAGES) onVoiceError(`Для правки можно приложить не больше ${MAX_EDIT_IMAGES} картинок.`);
       setSources((s) => [...s, ...next].slice(0, MAX_EDIT_IMAGES));
       requestAnimationFrame(() => box.current?.focus());
@@ -244,9 +280,40 @@ export function ImagesPage({
       onVoiceError('Не получилось открыть картинку.');
     }
   };
+  /**
+   * Следующая просьба в чате — про последнюю картинку, поэтому она сама встаёт в поле ввода
+   * (если модель умеет править). Убрали её крестиком — нарисуется новая с нуля.
+   */
+  const auto = useRef<string | null>(null);
+  const lastImage = busy ? undefined : [...thread].reverse().find((t) => t.job?.state === 'done' && t.job.image && !gone.has(t.job.image.id))?.job?.image?.id;
+  useEffect(() => {
+    if (mode !== 'chat' || !canEdit) {
+      // Ушли из чата или включили модель, которая не правит: приложенное само — убираем
+      if (auto.current) setSources([]);
+      auto.current = null;
+      return;
+    }
+    if (!lastImage) return;
+    let left = false;
+    prepareEdit(api.imageUrl(lastImage)).then(
+      (next) => {
+        if (left) return;
+        setSources((s) => {
+          if (s.length && !auto.current) return s;
+          auto.current = lastImage;
+          return [next];
+        });
+        // Поле подросло на приложенную картинку — не даём ему закрыть готовую
+        setTimeout(toEnd, 60);
+      },
+      () => {},
+    );
+    return () => void (left = true);
+  }, [mode, canEdit, lastImage, current?.id]);
   /** «Изменить» у нарисованной: правим именно её. */
   const editImage = async (id: string) => {
     try {
+      auto.current = null;
       setSources([await prepareEdit(api.imageUrl(id))]);
       requestAnimationFrame(() => box.current?.focus());
     } catch {
@@ -284,8 +351,9 @@ export function ImagesPage({
     for (const x of t.turns) if (x.job?.state === 'running') void follow(x.key, x.job.id);
   }, [open]);
   // Новый ход — прокручиваем вниз, как в чате
+  const toEnd = () => bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   useEffect(() => {
-    bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    toEnd();
   }, [thread.length]);
 
   // Поле растёт вместе с текстом
@@ -315,31 +383,55 @@ export function ImagesPage({
         persist();
         load();
         if (j.state !== 'cancelled') notify(threadRef.current.title, j.state === 'error' ? 'Не получилось нарисовать' : 'Картинка готова', id);
-        // Правили картинку — результат сразу готов к следующей правке
-        if (j.image && threadRef.current.id === shownRef.current && threadRef.current.turns.at(-1)?.key === key && threadRef.current.turns.at(-1)?.sources) {
-          const next = await prepareEdit(api.imageUrl(j.image.id)).catch(() => null);
-          if (next) setSources((s) => (s.length ? s : [next]));
-        }
         return;
       }
     }
   };
 
-  /** Новый ход: описание уходит в чат, справа — ваше сообщение, под ним рисуется картинка. */
-  const send = async () => {
+  const send = () => {
     const t = text.trim();
-    if (!t || !ready) return;
+    if (!t || !ready || translating) return;
+    setText('');
+    void draw(t, style, sources, autoShape(t, style));
+  };
+  /** «Нарисовать ещё раз»: то же описание новым ходом, прежняя картинка остаётся. */
+  const again = async (t: Turn) => {
+    const st = IMAGE_STYLES.find((x) => x.id === t.styleId) ?? null;
+    try {
+      const src = await Promise.all((t.sources ?? []).map(prepareEdit));
+      if (src.length && !canEdit) return void setBack(t.text, st, src);
+      await draw(t.text, st, src, t.shape);
+    } catch {
+      onVoiceError('Не получилось открыть картинку.');
+    }
+  };
+  /** Вернуть описание, стиль и картинки в поле ввода. */
+  const setBack = (s: string, st: ImageStyle | null, src: EditSource[]) => {
+    auto.current = null;
+    setText(s);
+    setStyle(st);
+    setSources(src);
+    requestAnimationFrame(() => box.current?.focus());
+  };
+  const rewrite = async (t: Turn) => {
+    try {
+      setBack(t.text, IMAGE_STYLES.find((x) => x.id === t.styleId) ?? null, await Promise.all((t.sources ?? []).map(prepareEdit)));
+    } catch {
+      onVoiceError('Не получилось открыть картинку.');
+    }
+  };
+
+  /** Новый ход: описание уходит в чат, справа — ваше сообщение, под ним рисуется картинка. */
+  const draw = async (t: string, style: ImageStyle | null, src: EditSource[], shape: ImageShape) => {
     askNotify();
     setError('');
-    const shape = autoShape(t, style);
-    const src = sources;
     const key = Date.now().toString(36);
     // Со стартового экрана — новый чат, из чата — следующий ход в нём же
     const turn: Turn = { key, text: t, styleId: style?.id, shape, ...(src.length ? { sources: src.map((x) => x.thumb), ratio: src[0].width / src[0].height } : {}) };
     if (mode === 'home' || !threadRef.current) setThreadAll({ id: uid(), title: makeTitle(t, 'Изображение'), createdAt: Date.now(), turns: [turn] });
     else setThread((th) => [...th, turn]);
     setMode('chat');
-    setText('');
+    auto.current = null;
     setSources([]);
     try {
       const id = await api.drawImage(style ? `${t}, ${style.suffix}` : t, shape, t, src.length ? { images: src.map((x) => x.full), width: src[0].width, height: src[0].height } : undefined);
@@ -397,7 +489,11 @@ export function ImagesPage({
             <div key={i} className="attach-thumb">
               <img src={s.thumb} alt={`Картинка ${i + 1} для правки`} onClick={() => setViewing({ src: s.thumb })} />
               {sources.length > 1 && <span className="attach-num">{i + 1}</span>}
-              <button className="attach-remove" aria-label="Убрать" onClick={() => setSources((x) => x.filter((_, k) => k !== i))}>
+              {/* Убрали единственную картинку — следующая рисуется с нуля */}
+              <button className="attach-remove" aria-label={mode === 'chat' && sources.length === 1 ? 'Рисовать с нуля' : 'Убрать'} {...(mode === 'chat' && sources.length === 1 ? { 'data-tip': '' } : {})} onClick={() => {
+                auto.current = null;
+                setSources((x) => x.filter((_, k) => k !== i));
+              }}>
                 <I.Close size={12} />
               </button>
             </div>
@@ -417,6 +513,7 @@ export function ImagesPage({
           ref={box}
           rows={1}
           hidden={dictating}
+          readOnly={translating}
           value={text}
           placeholder={editing ? (sources.length > 1 ? 'Например: добавь человека со второго фото на первое' : 'Что изменить?') : style ? `Опишите изображение в стиле «${style.name}»` : 'Опишите изображение'}
           onPaste={(e) => {
@@ -429,7 +526,7 @@ export function ImagesPage({
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
-              void send();
+              send();
             }
           }}
         />
@@ -447,7 +544,7 @@ export function ImagesPage({
             if (f.length) void attach(f);
           }}
         />
-        <button className="icon-btn ctl-btn" aria-label="Добавить картинку для правки" data-tip="" onClick={() => file.current?.click()}>
+        <button className="icon-btn ctl-btn" aria-label="Добавить изображение для правки" data-tip="" onClick={() => file.current?.click()}>
           <I.ImageAdd size={18} />
         </button>
         {dictating ? <Waveform levels={dict.levels} active={dict.state === 'rec'} /> : <div className="composer-spacer" />}
@@ -463,6 +560,7 @@ export function ImagesPage({
                       key={m.id}
                       active={m.id === model}
                       title={m.name}
+                      description={models.filter((x) => x.path && x.name === m.name).length > 1 ? m.quant : undefined}
                       onClick={() => {
                         close();
                         if (m.id !== model) onModel(m.id);
@@ -491,10 +589,26 @@ export function ImagesPage({
           className={'icon-btn ctl-btn send' + (ready ? ' ready' : '')}
           aria-label={editing ? 'Изменить' : 'Нарисовать'}
           disabled={!ready}
-          onClick={() => void send()}
+          onClick={send}
         >
           <I.Enter size={18} />
         </button>
+        {/* Значок на месте всегда, чтобы строка не прыгала; нечего переводить — бледный */}
+        {!dictating && (
+          <button
+            className={'icon-btn ctl-btn send images-translate' + (russian || undo ? ' ready' : '')}
+            aria-label={undo ? 'Вернуть русский' : 'Перевести на английский'}
+            data-tip=""
+            aria-disabled={translating || !(russian || undo)}
+            onClick={() => {
+              if (translating) return;
+              if (undo) setText(before!.ru);
+              else if (russian) void toEnglish();
+            }}
+          >
+            {translating ? <span className="spinner" /> : undo ? <I.Undo size={18} /> : <I.Translate size={18} />}
+          </button>
+        )}
       </div>
     </div>
   ) : (
@@ -539,7 +653,7 @@ export function ImagesPage({
         </button>
       ) : (
         <button className="starter" onMouseDown={(e) => e.preventDefault()} onClick={others}>
-          <I.Palette size={15} />
+          <I.Palette size={16} />
           Другие
         </button>
       )}
@@ -581,6 +695,12 @@ export function ImagesPage({
                       {st.name}
                     </span>
                   )}
+                  <div className="msg-user-actions">
+                    <CopyButton text={t.text} />
+                    <button className="icon-btn small" aria-label="Изменить промпт" data-tip="" onClick={() => void rewrite(t)}>
+                      <I.Rename size={16} />
+                    </button>
+                  </div>
                 </div>
                 <div className="images-turn-result">
                   {t.error ? (
@@ -596,20 +716,6 @@ export function ImagesPage({
                       >
                         <img src={api.imageUrl(img.id)} alt="" draggable={false} onError={() => setGone((g) => new Set(g).add(img.id))} />
                       </button>
-                      {/* В углу: изменить, посмотреть целиком и скачать */}
-                      <button className="tile-eye third" aria-label="Изменить изображение" data-tip="" onClick={() => void editImage(img.id)}>
-                        <I.Rename size={15} />
-                      </button>
-                      <button
-                        className="tile-eye second"
-                        aria-label="Посмотреть изображение" data-tip=""
-                        onClick={() => setViewing({ src: api.imageUrl(img.id), model: img.model })}
-                      >
-                        <I.Eye size={16} />
-                      </button>
-                      <a className="tile-eye" aria-label="Скачать изображение" data-tip="" href={api.imageUrl(img.id)} download={`synapane-${img.id}.png`}>
-                        <I.Download size={15} />
-                      </a>
                     </div>
                   ) : t.job?.state === 'cancelled' ? (
                     <p className="images-none">Остановлено.</p>
@@ -621,17 +727,38 @@ export function ImagesPage({
                       onStop={t.job ? () => void api.cancelImageJob(t.job!.id) : undefined}
                     />
                   )}
+                  {/* Что можно сделать с картинкой: видно всегда */}
+                  {(t.error || (t.job && t.job.state !== 'running')) && (
+                    <div className="msg-footer images-actions">
+                      {img && !gone.has(img.id) && (
+                        <button className="icon-btn small" aria-label="Изменить изображение" data-tip="" onClick={() => void editImage(img.id)}>
+                          <I.Restyle size={16} />
+                        </button>
+                      )}
+                      <button className="icon-btn small" aria-label="Нарисовать ещё раз" data-tip="" disabled={busy} onClick={() => void again(t)}>
+                        <I.Retry size={16} />
+                      </button>
+                      {img && !gone.has(img.id) && (
+                        <>
+                          <CopyButton label="Копировать изображение" copy={() => copyImage(api.imageUrl(img.id))} />
+                          <a className="icon-btn small" aria-label="Скачать изображение" data-tip="" href={api.imageUrl(img.id)} download={`synapane-${img.id}.png`}>
+                            <I.Download size={16} />
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             );
           })}
-          <div ref={bottom} />
         </div>
         {/* Поле ввода внизу, как в чате */}
         <div className="images-chat-dock">
           {composer}
           {pills}
         </div>
+        <div ref={bottom} />
         {viewer}
       </div>
       </>
@@ -685,17 +812,17 @@ export function ImagesPage({
             </div>
           )}
           {below === 'mine' && list && !list.length && (
-            <div className="images-empty">
-              <I.Palette size={36} />
-              <p>Пока нет ни одного изображения</p>
+            <div className="page-empty">
+              <I.Palette size={32} />
+              <p>Изображений пока нет</p>
               <button
-                className="btn primary"
+                className="btn small"
                 onClick={() => {
                   setBelow('styles');
                   requestAnimationFrame(() => box.current?.focus());
                 }}
               >
-                Нарисовать
+                <I.Plus size={14} /> Нарисовать
               </button>
             </div>
           )}
@@ -713,11 +840,11 @@ export function ImagesPage({
                   {/* В углу при наведении: изменить, удалить и посмотреть целиком */}
                   {model && (
                     <button className="tile-eye third" aria-label="Изменить изображение" data-tip="" onClick={() => editMine(g.id)}>
-                      <I.Rename size={15} />
+                      <I.Restyle size={16} />
                     </button>
                   )}
                   <button className="tile-eye second danger" aria-label="Удалить изображение" data-tip="" onClick={() => void remove(g.id)}>
-                    <I.Delete size={15} />
+                    <I.Delete size={16} />
                   </button>
                   <button className="tile-eye" aria-label="Посмотреть изображение" data-tip="" onClick={() => setViewing({ src: api.imageUrl(g.id), model: g.model })}>
                     <I.Eye size={16} />

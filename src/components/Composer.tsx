@@ -1,15 +1,17 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import * as I from '../icons';
-import { api, REASONING_LEVELS, type AttachedFile, type Settings } from '../api';
-import { COMMANDS, type SlashCommand } from '../commands';
+import { api, REASONING_LEVELS, type AttachedFile, type OwnCommand, type Settings } from '../api';
+import { COMMANDS, NEW_COMMAND, expandCommand, type SlashCommand } from '../commands';
+import { plural } from '../agent';
 import { formatBytes, type ContextPart } from '../utils';
 import { startRecording, type Recording } from '../voice';
-import { GpuMeter } from './GpuMeter';
+import { GpuPop, GpuRow, refreshGpu } from './GpuMeter';
 import { Presence, useDismiss } from './Overlays';
 import { cachedModels, refreshModels } from './Pages';
-import { DownloadRow, VoiceDesc, useDownloads } from './SetupWizard';
+import { DownloadRow, VoiceDesc, useDownloads, voiceSize } from './SetupWizard';
 import { ModelLogo } from './ModelLogo';
-import type { SetupInfo, VoiceModel } from '../api';
+import type { CloudModel, SetupInfo, VoiceModel } from '../api';
+import type { AttachedView } from './FileDoc';
 
 /** Модель, которую микрофон предлагает скачать первой: лучшая для русского (как в каталоге на сервере). */
 const FIRST_VOICE: VoiceModel = {
@@ -295,6 +297,7 @@ export function VoiceMic({
             <div className="menu-label">Голосовой ввод</div>
             <DownloadRow
               title={FIRST_VOICE.name}
+              size={voiceSize(FIRST_VOICE)}
               desc={<VoiceDesc v={FIRST_VOICE} />}
               icon={<ModelLogo family={FIRST_VOICE.family} />}
               job={jobs[FIRST_VOICE.id]}
@@ -326,6 +329,8 @@ export function VoiceMic({
 interface Props {
   /** Подставить текст в поле (подсказки на пустом экране); n меняется при каждом нажатии. */
   prefill?: { text: string; n: number };
+  /** Новый чат: поле выше на одну пустую строку. */
+  tall?: boolean;
   images: string[];
   files: AttachedFile[];
   onAddFiles: (files: File[]) => void;
@@ -355,11 +360,17 @@ interface Props {
   context: { parts: ContextPart[]; exact: boolean };
   chat: Settings['chat'];
   onChatChange: (c: Settings['chat']) => void;
+  /** Свои команды — в меню «/» выше встроенных. */
+  ownCommands: OwnCommand[];
+  /** Модель умеет пользоваться инструментами: без них интернет ей не дать. */
+  canWeb: boolean;
   /** Проект чата (рабочая папка + чаты в ней); null — обычный чат без папки. */
   project: { id: string; name: string } | null;
   /** Все проекты — для меню под полем ввода. */
   projects: { id: string; name: string; folder?: string }[];
   onProjectChange: (projectId: string | null) => void;
+  /** Рабочая папка чата: из неё выбирают файлы через «@»; null — папки нет. */
+  folder: string | null;
   /** Окно Windows «Выбор папки». */
   onPickWorkFolder: () => void;
   /** «Начать с нуля» — новая пустая папка. */
@@ -371,16 +382,20 @@ interface Props {
   onCompact?: () => void;
   /** Открыть прикреплённую картинку на весь экран. */
   onOpenImage: (src: string) => void;
+  onOpenFiles: (view: AttachedView) => void;
   sendKey: 'enter' | 'ctrl-enter';
   /** Название модели и размер её памяти — от сервера. */
   modelName: string;
-  /** Включить другую скачанную модель (путь к файлу). */
+  /** Включить другую модель: путь к файлу или id модели по API. */
   onSwitchModel: (path: string) => void;
   /** Открыть страницу «Модели». */
   onOpenModels: () => void;
+  /** Чат по API: добавленные модели и та, что отвечает в этом чате. Нет — отвечает модель на компьютере. */
+  /** via — через какой сервис каждая модель; нужно, только когда их несколько. */
+  cloud?: { models: CloudModel[]; current?: string; via?: Record<string, string> };
   contextSize: number;
-  /** Видеокарта: скорость ответа, модель выгружена, «Освободить» и «Загрузить». */
-  gpu: { tps?: number; asleep: boolean; locked?: boolean; onUnload: () => Promise<void>; onWake: () => void };
+  /** Видеокарта: скорость ответа, модель выгружена, «Освободить» и «Загрузить». Нет — показывать нечего. */
+  gpu?: { tps?: number; asleep: boolean; locked?: boolean; onUnload: () => Promise<void>; onWake: () => void };
 }
 
 /** Кнопка-переключатель под полем ввода с выпадающим списком вверх. */
@@ -416,12 +431,14 @@ export function Chip({
 
 export function Option({
   active,
+  icon,
   title,
   description,
   disabled,
   onClick,
 }: {
   active: boolean;
+  icon?: ReactNode;
   title: string;
   description?: string;
   disabled?: boolean;
@@ -429,13 +446,31 @@ export function Option({
 }) {
   return (
     <button className={'option' + (active ? ' active' : '')} disabled={disabled} onClick={onClick}>
+      {icon}
       <span className="option-text">
         <span className="option-title">{title}</span>
         {description && <span className="option-desc">{description}</span>}
       </span>
-      {active && <I.Check size={15} className="option-check" />}
+      {active && <I.Check size={14} className="option-check" />}
     </button>
   );
+}
+
+/** Файлы под набранное после «@»: сначала совпало начало имени, потом имя, потом путь. */
+function findFiles(names: string[], query: string): string[] {
+  const q = query.toLowerCase().replace(/\\/g, '/');
+  if (!q) return names.slice(0, 8);
+  const rank = (f: string) => {
+    const low = f.toLowerCase();
+    const name = low.slice(low.lastIndexOf('/') + 1);
+    return name.startsWith(q) ? 0 : name.includes(q) ? 1 : low.includes(q) ? 2 : 3;
+  };
+  return names
+    .map((f) => [f, rank(f)] as const)
+    .filter(([, r]) => r < 3)
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, 8)
+    .map(([f]) => f);
 }
 
 /** Скачанные модели в меню под полем ввода. Пока список не пришёл, видна только текущая. */
@@ -445,8 +480,7 @@ function ModelList({ current, locked, onPick }: { current: string; locked?: bool
     refreshModels().then(setInfo, () => {});
   }, []);
   const models = info?.models ?? [];
-  const isCurrent = (m: { path: string; name: string }) =>
-    info?.model ? m.path.toLowerCase() === info.model.toLowerCase() : m.name === current;
+  const isCurrent = (m: { path: string; name: string }) => (info?.model ? m.path.toLowerCase() === info.model.toLowerCase() : m.name === current);
   if (!models.some(isCurrent)) return <Option active title={current} onClick={() => {}} />;
   return (
     <>
@@ -485,25 +519,25 @@ function ProjectMenu({
           <div className="menu-label">Проекты</div>
           {recent.map((pr) => (
             <button key={pr.id} className="pmenu-item" onClick={() => onPick(pr.id)}>
-              {pr.folder ? <I.Folder size={15} /> : <I.Projects size={15} />}
+              {pr.folder ? <I.Folder size={16} /> : <I.Projects size={16} />}
               <span className="pmenu-name">{pr.name}</span>
-              {current === pr.id && <I.Check size={15} className="option-check" />}
+              {current === pr.id && <I.Check size={14} className="option-check" />}
             </button>
           ))}
           <div className="menu-sep" />
         </>
       )}
       <button className="pmenu-item" onClick={onOpen}>
-        <I.WorkFolder size={15} />
+        <I.WorkFolder size={16} />
         <span className="pmenu-name">Открыть папку</span>
       </button>
       <button className="pmenu-item" onClick={onNew}>
-        <I.NewFolder size={15} />
+        <I.NewFolder size={16} />
         <span className="pmenu-name">Начать с нуля</span>
       </button>
       {current && (
         <button className="pmenu-item" onClick={() => onPick(null)}>
-          <I.Close size={15} />
+          <I.Close size={16} />
           <span className="pmenu-name">Без проекта</span>
         </button>
       )}
@@ -513,6 +547,7 @@ function ProjectMenu({
 
 const PART_COLOR: Record<ContextPart['id'], string> = {
   rules: 'var(--ctx-rules)',
+  project: 'color-mix(in srgb, var(--ctx-rules) 45%, var(--ctx-profile))',
   profile: 'var(--ctx-profile)',
   memory: 'var(--ctx-memory)',
   summary: 'var(--ctx-summary)',
@@ -600,6 +635,9 @@ export function Composer(p: Props) {
   }, [p.modelName]);
   const [text, setText] = useState('');
   const [plusOpen, setPlusOpen] = useState(false);
+  const [gpuOpen, setGpuOpen] = useState(false);
+  // Свободная видеопамять известна заранее: меню модели открывается сразу целиком
+  useEffect(() => void refreshGpu(), []);
   const [cmdSel, setCmdSel] = useState(0);
   const [cmdDismissed, setCmdDismissed] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
@@ -616,15 +654,18 @@ export function Composer(p: Props) {
     el?.focus();
   };
   // Подсказка с пустого экрана: текст в поле, курсор в конец — дописать своё
-  useEffect(() => {
-    if (!p.prefill) return;
-    setText(p.prefill.text);
+  const fill = (t: string) => {
+    setText(t);
     requestAnimationFrame(() => {
       const el = ta.current;
       if (!el) return;
       el.focus();
       el.setSelectionRange(el.value.length, el.value.length);
+      el.scrollTop = el.scrollHeight;
     });
+  };
+  useEffect(() => {
+    if (p.prefill) fill(p.prefill.text);
   }, [p.prefill]);
   const dict = useDictation(insertText, p.onError);
   const dictating = dict.state !== 'idle';
@@ -642,14 +683,49 @@ export function Composer(p: Props) {
 
   // ---- Слеш-команды ----
   const slashMatch = /^\/(\S*)$/.exec(text);
-  const commands: SlashCommand[] = useMemo(
-    () => (slashMatch ? COMMANDS.filter((c) => c.name.startsWith(slashMatch[1].toLowerCase())) : []),
-    [slashMatch?.[1]],
-  );
+  // Сначала свои — строками, под ними встроенные — двумя колонками по cmdRows строк
+  const [ownFound, builtIn] = useMemo(() => {
+    const found = (list: (SlashCommand & { text?: string })[]) => (slashMatch ? list.filter((c) => c.name.startsWith(slashMatch[1].toLowerCase())) : []);
+    return [found([...p.ownCommands.map((c) => ({ ...c, description: c.text })), NEW_COMMAND]), found(COMMANDS)];
+  }, [slashMatch?.[1], p.ownCommands]);
+  const commands = [...ownFound, ...builtIn];
+  const cmdRows = Math.ceil(builtIn.length / 2);
   const cmdOpen = !!slashMatch && !cmdDismissed && commands.length > 0;
   useEffect(() => setCmdSel(0), [slashMatch?.[1]]);
 
-  const runCommand = (c: SlashCommand) => {
+  // ---- Файл через «@» ----
+  const [caret, setCaret] = useState(0);
+  const atMatch = p.folder && !slashMatch ? /(?:^|\s)@([^\s@"]*)$/.exec(text.slice(0, caret)) : null;
+  const atQuery = atMatch?.[1];
+  const [names, setNames] = useState<string[]>([]);
+  // Список — заново при каждом «@»: агент мог создать новые файлы
+  useEffect(() => {
+    if (atQuery === undefined || !p.folder) return;
+    let off = false;
+    api.folderFiles(p.folder).then((l) => !off && setNames(l), () => !off && setNames([]));
+    return () => {
+      off = true;
+    };
+  }, [atQuery === undefined, p.folder]);
+  const atFiles = useMemo(() => (atQuery === undefined ? [] : findFiles(names, atQuery)), [names, atQuery]);
+  const atOpen = !!atMatch && !cmdDismissed && atFiles.length > 0;
+  const [atSel, setAtSel] = useState(0);
+  useEffect(() => setAtSel(0), [atQuery]);
+  const pickFile = (file: string) => {
+    const from = caret - atQuery!.length;
+    const name = (/\s/.test(file) ? `"${file}"` : file) + ' ';
+    const next = text.slice(0, from) + name + text.slice(caret).replace(/^ /, '');
+    setText(next);
+    setCaret(from + name.length);
+    requestAnimationFrame(() => {
+      ta.current?.focus();
+      ta.current?.setSelectionRange(from + name.length, from + name.length);
+    });
+  };
+
+  const runCommand = (c: SlashCommand & { text?: string }) => {
+    // Своя — текст в поле, курсор под ним: дописать своё или сразу отправить
+    if (c.text) return fill(c.text + '\n\n');
     setText('');
     p.onCommand(c.name);
   };
@@ -664,7 +740,7 @@ export function Composer(p: Props) {
     const max = Math.min(240, window.innerHeight * 0.3);
     el.style.height = Math.min(el.scrollHeight, max) + 'px';
     el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
-  }, [text, dictating]);
+  }, [text, dictating, p.tall]);
   // Высота поля меняется плавно (запись ↔ текст, строка «Слушаю…»): кнопки внизу стоят, поле растёт вверх
   const boxRef = useRef<HTMLDivElement>(null);
   const boxH = useRef(0);
@@ -702,12 +778,12 @@ export function Composer(p: Props) {
   const send = () => {
     // Модель ещё отвечает — не обрываем, а ставим сообщение в очередь
     if (p.streaming && text.trim()) {
-      p.onQueue(text.trim());
+      p.onQueue(expandCommand(text.trim(), p.ownCommands));
       setText('');
       return;
     }
     if (!canSend) return;
-    p.onSend(text.trim());
+    p.onSend(expandCommand(text.trim(), p.ownCommands));
     setText('');
   };
 
@@ -723,6 +799,13 @@ export function Composer(p: Props) {
         setCmdSel((s) => (s - 1 + commands.length) % commands.length);
         return;
       }
+      // Влево и вправо — в соседнюю колонку, если там есть команда
+      const side = cmdSel + (e.key === 'ArrowRight' ? cmdRows : e.key === 'ArrowLeft' ? -cmdRows : 0);
+      if (side !== cmdSel && cmdSel >= ownFound.length && side >= ownFound.length && side < commands.length) {
+        e.preventDefault();
+        setCmdSel(side);
+        return;
+      }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
         runCommand(commands[cmdSel]);
@@ -731,6 +814,16 @@ export function Composer(p: Props) {
       if (e.key === 'Escape') {
         e.preventDefault();
         setCmdDismissed(true);
+        return;
+      }
+    }
+    if (atOpen) {
+      const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+      if (step || e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape') {
+        e.preventDefault();
+        if (step) setAtSel((s) => (s + step + atFiles.length) % atFiles.length);
+        else if (e.key === 'Escape') setCmdDismissed(true);
+        else pickFile(atFiles[atSel] ?? atFiles[0]);
         return;
       }
     }
@@ -743,6 +836,22 @@ export function Composer(p: Props) {
   };
 
   // Файлы из папок показываем одной «плашкой» на папку
+  const slashItem = (c: SlashCommand & { text?: string }, i: number) => (
+    <button
+      key={(c.text ? 'own:' : '') + c.name}
+      ref={i === cmdSel ? (el) => el?.scrollIntoView({ block: 'nearest' }) : undefined}
+      className={'slash-item' + (i === cmdSel ? ' selected' : '')}
+      onMouseMove={() => i !== cmdSel && setCmdSel(i)}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        runCommand(c);
+      }}
+    >
+      <span className="slash-name">/{c.name}</span>
+      <span className="slash-desc">{c.description}</span>
+    </button>
+  );
+
   const looseFiles = p.files.filter((f) => !f.folder);
   const folders = [...new Set(p.files.filter((f) => f.folder).map((f) => f.folder!))].map((name) => {
     const list = p.files.filter((f) => f.folder === name);
@@ -753,22 +862,48 @@ export function Composer(p: Props) {
     <div className="composer-wrap">
       <div className="composer-box">
         {cmdOpen && (
-          <div className="slash-menu">
-            <div className="menu-label">Команды</div>
-            {commands.map((c, i) => (
-              <button
-                key={c.name}
-                className={'slash-item' + (i === cmdSel ? ' selected' : '')}
-                onMouseEnter={() => setCmdSel(i)}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  runCommand(c);
-                }}
-              >
-                <span className="slash-name">/{c.name}</span>
-                <span className="slash-desc">{c.description}</span>
-              </button>
-            ))}
+          <div
+            className="slash-menu"
+            // На пустом экране поле стоит посередине: меню не выше свободного места над ним
+            ref={(el) => {
+              if (el) el.style.maxHeight = Math.min(420, el.parentElement!.getBoundingClientRect().top - 24) + 'px';
+            }}
+          >
+            {ownFound.length > 0 && <div className="menu-label">Свои команды</div>}
+            {ownFound.map(slashItem)}
+            {builtIn.length > 0 && <div className="menu-label">Команды</div>}
+            <div className="slash-cols" style={{ '--rows': cmdRows } as CSSProperties}>
+              {builtIn.map((c, i) => slashItem(c, ownFound.length + i))}
+            </div>
+          </div>
+        )}
+
+        {atOpen && (
+          <div
+            className="slash-menu"
+            ref={(el) => {
+              if (el) el.style.maxHeight = Math.min(420, el.parentElement!.getBoundingClientRect().top - 24) + 'px';
+            }}
+          >
+            <div className="menu-label">Файлы</div>
+            {atFiles.map((f, i) => {
+              const cut = f.lastIndexOf('/') + 1;
+              return (
+                <button
+                  key={f}
+                  className={'slash-item file' + (i === atSel ? ' selected' : '')}
+                  onMouseMove={() => i !== atSel && setAtSel(i)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pickFile(f);
+                  }}
+                >
+                  <I.File size={16} />
+                  <span className="file-name">{f.slice(cut)}</span>
+                  {cut > 0 && <span className="slash-desc">{f.slice(0, cut - 1)}</span>}
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -816,13 +951,14 @@ export function Composer(p: Props) {
               ))}
               {folders.map((f) => (
                 <div key={'d' + f.name} className="attach-chip">
+                  <button className="attach-open" aria-label={`Открыть «${f.name}»`} onClick={() => p.onOpenFiles({ name: f.name, files: p.files.filter((x) => x.folder === f.name), folder: true })} />
                   <span className="attach-chip-icon">
                     <I.Folder size={16} />
                   </span>
                   <div className="attach-chip-text">
                     <div className="attach-chip-name">{f.name}</div>
                     <div className="attach-chip-meta">
-                      {f.count} файлов · {formatBytes(f.size)}
+                      {plural(f.count, 'файл', 'файла', 'файлов')} · {formatBytes(f.size)}
                     </div>
                   </div>
                   <button className="attach-remove" aria-label="Убрать" onClick={() => p.onRemoveFile('', f.name)}>
@@ -832,8 +968,9 @@ export function Composer(p: Props) {
               ))}
               {looseFiles.map((f) => (
                 <div key={'f' + f.name} className="attach-chip">
+                  <button className="attach-open" aria-label={`Открыть «${f.name}»`} onClick={() => p.onOpenFiles({ name: f.name, files: [f] })} />
                   <span className="attach-chip-icon">
-                    <I.File size={16} />
+                    <I.FileKind name={f.name} size={16} />
                   </span>
                   <div className="attach-chip-text">
                     <div className="attach-chip-name">{f.name}</div>
@@ -879,9 +1016,11 @@ export function Composer(p: Props) {
               rows={1}
               hidden={dictating}
               value={text}
-              placeholder="Напишите сообщение или «/» для команд"
+              placeholder={p.folder ? 'Напишите сообщение, «/» для команд, «@» для файлов' : 'Напишите сообщение или «/» для команд'}
+              onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
               onChange={(e) => {
                 setText(e.target.value);
+                setCaret(e.target.selectionStart);
                 setCmdDismissed(false);
               }}
               onKeyDown={onKeyDown}
@@ -915,7 +1054,7 @@ export function Composer(p: Props) {
             {/* «Отправить» (↵) или «стоп» (■). Модель отвечает, а в поле есть текст — кнопка отправляет его в очередь */}
             {p.streaming && !text.trim() ? (
               <button className="icon-btn ctl-btn stop" aria-label="Остановить ответ" onClick={p.onStop}>
-                <I.Stop size={15} emphasis="fill" />
+                <I.Stop size={16} emphasis="fill" />
               </button>
             ) : (
               <button
@@ -933,7 +1072,7 @@ export function Composer(p: Props) {
 
       <div className="composer-toolbar">
         <Chip
-          icon={p.project ? <I.WorkFolder size={15} /> : <I.Folder size={15} />}
+          icon={p.project ? <I.WorkFolder size={16} /> : <I.Folder size={16} />}
           label={p.project ? p.project.name : 'Без проекта'}
         >
           {(close) =>
@@ -966,15 +1105,31 @@ export function Composer(p: Props) {
         >
           {(close) => (
             <>
-              <ModelList
-                current={p.modelName}
-                locked={p.streaming}
-                onPick={(path) => {
-                  close();
-                  p.onSwitchModel(path);
-                }}
-              />
-              <div className="menu-sep" />
+              {p.cloud ? (
+                p.cloud.models.map((m) => (
+                  <Option
+                    key={m.id}
+                    active={m.id === p.cloud?.current}
+                    disabled={p.streaming && m.id !== p.cloud?.current}
+                    title={m.name}
+                    description={p.cloud?.via?.[m.service]}
+                    onClick={() => {
+                      close();
+                      if (m.id !== p.cloud?.current) p.onSwitchModel(m.id);
+                    }}
+                  />
+                ))
+              ) : (
+                <ModelList
+                  current={p.modelName}
+                  locked={p.streaming}
+                  onPick={(path) => {
+                    close();
+                    p.onSwitchModel(path);
+                  }}
+                />
+              )}
+              {(!p.cloud || p.cloud.models.length > 0) && <div className="menu-sep" />}
               {REASONING_LEVELS.map((l) => (
                 <Option
                   key={l.id}
@@ -987,6 +1142,14 @@ export function Composer(p: Props) {
                 />
               ))}
               <div className="menu-sep" />
+              {p.gpu && (
+                <GpuRow
+                  onOpen={() => {
+                    close();
+                    setGpuOpen(true);
+                  }}
+                />
+              )}
               <button
                 className="option"
                 onClick={() => {
@@ -1011,9 +1174,21 @@ export function Composer(p: Props) {
           disabled={p.streaming}
           onClick={() => p.onMemoryChange(!p.memoryOn)}
         >
-          <I.BrainToggle size={18} off={!p.memoryOn} />
+          <I.SlashToggle icon="brain" off={!p.memoryOn} />
         </button>
-        <GpuMeter {...p.gpu} />
+        {p.canWeb && (
+          <button
+            className="memory-btn web-btn"
+            role="switch"
+            aria-label="Интернет"
+            data-tip={p.chat.web ? 'Интернет: включён' : 'Интернет: выключен'}
+            aria-checked={p.chat.web}
+            onClick={() => p.onChatChange({ ...p.chat, web: !p.chat.web })}
+          >
+            <I.SlashToggle icon="globe" off={!p.chat.web} />
+          </button>
+        )}
+        {p.gpu && <GpuPop {...p.gpu} open={gpuOpen} onClose={() => setGpuOpen(false)} />}
         <ContextMeter parts={p.context.parts} size={p.contextSize} onCompact={p.onCompact} />
       </div>
     </div>

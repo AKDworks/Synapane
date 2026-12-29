@@ -1,6 +1,6 @@
-import type { ApiMessage, AttachedFile, ChatSummary, MessageVersion, StoredChat, StoredMessage } from './api';
-import { agentApiMessages, agentChars } from './agent';
-import { MAX_DOC_BYTES, isDocx, isPdf, readDocx, readPdf } from './documents';
+import type { ApiMessage, AttachedFile, MessageVersion, StoredChat, StoredMessage } from './api';
+import { agentApiMessages, agentChars, saidBy } from './agent';
+import { MAX_DOC_BYTES, isDocFile, readDocFile } from './documents';
 
 /**
  * «Следить за концом» при прокрутке, пока что-то дописывается (ответ модели, код артефакта).
@@ -39,27 +39,6 @@ export function formatSeconds(ms: number): string {
   return s < 60 ? `${s} с` : `${Math.floor(s / 60)} мин ${s % 60} с`;
 }
 
-/** Группы как в сайдбаре: Сегодня / Вчера / 7 дней / 30 дней / Ранее. */
-export function groupChats(chats: ChatSummary[]): { label: string; items: ChatSummary[] }[] {
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
-  const t = startOfToday.getTime();
-  const D = 86_400_000;
-  const groups: { label: string; test: (u: number) => boolean }[] = [
-    { label: 'Сегодня', test: (u) => u >= t },
-    { label: 'Вчера', test: (u) => u >= t - D },
-    { label: 'Последние 7 дней', test: (u) => u >= t - 7 * D },
-    { label: 'Последние 30 дней', test: (u) => u >= t - 30 * D },
-    { label: 'Ранее', test: () => true },
-  ];
-  const out = groups.map((g) => ({ label: g.label, items: [] as ChatSummary[] }));
-  for (const c of chats) {
-    const i = groups.findIndex((g) => g.test(c.updatedAt));
-    out[i].items.push(c);
-  }
-  return out.filter((g) => g.items.length > 0);
-}
-
 /**
  * Превращает историю чата в формат OpenAI для модели.
  * currentId — ответ, который сейчас пишется: у него шаги агента уходят полностью, у прошлых — сжато.
@@ -70,7 +49,7 @@ export function toApiMessages(messages: StoredMessage[], currentId?: string, kee
   return messages.flatMap((m): ApiMessage | ApiMessage[] => {
     if (m.role === 'assistant' && m.steps?.length)
       return m.id !== currentId ? agentApiMessages(m, true) : agentApiMessages(m, keepRecent ?? false, hard);
-    const text = m.role === 'user' ? withFiles(m.content, m.files) : m.content;
+    const text = m.role === 'user' ? withFiles(m.content, m.files) : saidBy(m);
     if (m.role === 'user' && m.images?.length) {
       return {
         role: 'user',
@@ -85,23 +64,18 @@ export function toApiMessages(messages: StoredMessage[], currentId?: string, kee
 }
 
 
+/** Деньги: «0,0012 $», «0,30 $», «3,40 $». */
+export function usd(n: number): string {
+  if (!n) return '0 $';
+  if (n < 0.0001) return 'меньше 0,0001 $';
+  return `${n >= 0.1 ? n.toFixed(2) : String(Number(n.toPrecision(2)))} $`.replace('.', ',');
+}
+
 /** Файлы уходят в модель текстом перед сообщением. */
 function withFiles(text: string, files?: AttachedFile[]): string {
   if (!files?.length) return text;
   const blocks = files.map((f) => `<file name="${f.folder ? f.folder + '/' : ''}${f.name}">\n${f.text}\n</file>`);
   return blocks.join('\n\n') + (text ? '\n\n' + text : '');
-}
-
-/** Грубая оценка числа токенов (≈3.5 символа на токен, картинка ≈ 768). */
-export function estimateTokens(messages: { content: string; images?: string[]; files?: AttachedFile[]; reasoning?: string }[]): number {
-  let chars = 0;
-  let images = 0;
-  for (const m of messages) {
-    chars += m.content.length + (m.reasoning?.length ?? 0);
-    for (const f of m.files ?? []) chars += f.text.length + f.name.length + 20;
-    images += m.images?.length ?? 0;
-  }
-  return Math.round(chars / 3.5) + images * 768;
 }
 
 // ---------- Чтение файлов и папок ----------
@@ -114,9 +88,16 @@ const SKIP_DIRS = /(^|\/)(node_modules|\.git|dist|build|\.venv|venv|__pycache__|
 async function readTextFile(file: File): Promise<string | null> {
   if (file.size > MAX_FILE_BYTES) return null;
   const buf = new Uint8Array(await file.arrayBuffer());
+  // «Юникод» из Блокнота: два байта на букву
+  if ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)) return new TextDecoder(buf[0] === 0xff ? 'utf-16le' : 'utf-16be').decode(buf);
   // Нулевой байт в начале — почти наверняка не текст
   if (buf.subarray(0, 8192).includes(0)) return null;
-  return new TextDecoder('utf-8').decode(buf);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    // Старые русские файлы бывают в кодировке Windows
+    return new TextDecoder('windows-1251').decode(buf);
+  }
 }
 
 export interface ReadResult {
@@ -127,17 +108,17 @@ export interface ReadResult {
 }
 
 /**
- * Текст любого поддерживаемого файла: обычный текст, PDF, Word .docx.
+ * Текст любого поддерживаемого файла: обычный текст, PDF, Word, Excel, PowerPoint.
  * PDF-скан без текста — картинки страниц. null + причина — не получилось.
  */
 async function readAny(f: File): Promise<{ text: string } | { images: string[] } | { error: string }> {
   try {
-    if (isPdf(f) || isDocx(f)) {
+    if (isDocFile(f)) {
       if (f.size > MAX_DOC_BYTES) return { error: 'больше 50 МБ' };
-      if (isPdf(f)) return await readPdf(f);
-      const text = await readDocx(f);
-      return text === null ? { error: 'не открылся' } : { text };
+      return (await readDocFile(f)) ?? { error: 'не открылся' };
     }
+    const old = /\.(doc|xls|ppt)$/i.exec(f.name);
+    if (old) return { error: `старый формат, сохраните как ${old[0].toLowerCase()}x` };
     if (f.size > MAX_FILE_BYTES) return { error: 'больше 512 КБ' };
     const text = await readTextFile(f);
     return text === null ? { error: 'не текст' } : { text };
@@ -146,8 +127,14 @@ async function readAny(f: File): Promise<{ text: string } | { images: string[] }
   }
 }
 
-/** Разбирает выбранные файлы: картинки → картинки, текст, PDF и Word → файлы, остальное — пропуск. */
-export async function readFiles(list: File[]): Promise<ReadResult> {
+/** Документы храним и целиком: модели хватает текста, а человеку нужно открыть сам документ. */
+async function original(f: File, keepDoc: (f: File) => Promise<string>): Promise<{ doc?: string }> {
+  const doc = isDocFile(f) ? await keepDoc(f).catch(() => undefined) : undefined;
+  return doc ? { doc } : {};
+}
+
+/** Разбирает выбранные файлы: картинки → картинки, текст и документы → файлы, остальное — пропуск. */
+export async function readFiles(list: File[], keepDoc: (f: File) => Promise<string>): Promise<ReadResult> {
   const out: ReadResult = { images: [], files: [], skipped: [] };
   for (const f of list) {
     if (f.type.startsWith('image/')) {
@@ -157,7 +144,9 @@ export async function readFiles(list: File[]): Promise<ReadResult> {
     const r = await readAny(f);
     if ('error' in r) out.skipped.push(`${f.name} (${r.error})`);
     else if ('images' in r) out.images.push(...r.images);
-    else out.files.push({ name: f.name, size: f.size, text: r.text });
+    else {
+      out.files.push({ name: f.name, size: f.size, text: r.text, ...(await original(f, keepDoc)) });
+    }
   }
   return out;
 }
@@ -169,7 +158,7 @@ export interface PathFile {
 }
 
 /** Читает папку: только текстовые файлы, без node_modules/.git и т.п. */
-export async function readFolder(list: PathFile[]): Promise<ReadResult & { folder: string }> {
+export async function readFolder(list: PathFile[], keepDoc: (f: File) => Promise<string>): Promise<ReadResult & { folder: string }> {
   const out = { images: [] as string[], files: [] as AttachedFile[], skipped: [] as string[], folder: '' };
   let total = 0;
   for (const { file: f, path } of list) {
@@ -187,7 +176,7 @@ export async function readFolder(list: PathFile[]): Promise<ReadResult & { folde
       continue;
     }
     total += r.text.length;
-    out.files.push({ name: inner, size: f.size, text: r.text, folder: root });
+    out.files.push({ name: inner, size: f.size, text: r.text, folder: root, ...(await original(f, keepDoc)) });
   }
   return out;
 }
@@ -214,8 +203,8 @@ export async function walkEntry(entry: FileSystemEntry, prefix = ''): Promise<Pa
 
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} Б`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} КБ`;
-  return `${(n / 1024 / 1024).toFixed(1)} МБ`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0).replace('.', ',')} КБ`;
+  return `${(n / 1024 / 1024).toFixed(1).replace('.', ',')} МБ`;
 }
 
 const MAX_IMAGE_SIDE = 2048;
@@ -288,10 +277,23 @@ export async function copyText(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);
 }
 
+/** Картинку — в буфер обмена: её можно вставить в любую программу. */
+export async function copyImage(url: string): Promise<void> {
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  const c = document.createElement('canvas');
+  c.width = img.naturalWidth;
+  c.height = img.naturalHeight;
+  c.getContext('2d')!.drawImage(img, 0, 0);
+  const blob = await new Promise<Blob>((ok, no) => c.toBlob((b) => (b ? ok(b) : no(new Error('пустая картинка'))), 'image/png'));
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+}
+
 // ---------- Окно «Контекст»: из чего состоит память модели ----------
 
 export interface ContextPart {
-  id: 'rules' | 'profile' | 'memory' | 'summary' | 'messages' | 'attachments';
+  id: 'rules' | 'project' | 'profile' | 'memory' | 'summary' | 'messages' | 'attachments';
   label: string;
   tokens: number;
 }
@@ -305,6 +307,8 @@ const filesChars = (files?: AttachedFile[]) => (files ?? []).reduce((s, f) => s 
  */
 export function contextBreakdown(o: {
   rules: string;
+  /** Правила проекта из AGENTS.md. */
+  project: string;
   profile: string;
   /** Память о пользователе и описание её инструмента; выключена — пусто. */
   memory: string;
@@ -318,7 +322,7 @@ export function contextBreakdown(o: {
   const attOf = (ms: { images?: string[]; files?: AttachedFile[] }[]) =>
     ms.reduce((s, m) => s + tok(filesChars(m.files)) + (m.images?.length ?? 0) * 768, 0);
   const summaryTokens = tok(o.summary?.length ?? 0);
-  const fixed = tok(o.rules.length) + tok(o.profile.length) + tok(o.memory.length) + summaryTokens;
+  const fixed = tok(o.rules.length) + tok(o.project.length) + tok(o.profile.length) + tok(o.memory.length) + summaryTokens;
 
   // Поправка по точному размеру прошлого запроса
   let factor = 1;
@@ -339,6 +343,7 @@ export function contextBreakdown(o: {
     exact,
     parts: [
       { id: 'rules', label: 'Системные правила', tokens: f(tok(o.rules.length)) },
+      ...(o.project ? [{ id: 'project' as const, label: 'Правила проекта', tokens: f(tok(o.project.length)) }] : []),
       { id: 'profile', label: 'Пожелания из настроек', tokens: f(tok(o.profile.length)) },
       { id: 'memory', label: 'Память о вас', tokens: f(tok(o.memory.length)) },
       ...(o.summary ? [{ id: 'summary' as const, label: 'Пересказ (сжатое начало)', tokens: f(summaryTokens) }] : []),
@@ -369,11 +374,6 @@ export function messageTime(t: number, now = Date.now()): string {
 /** То же для списков (поиск, артефакты) — без часов: «только что», «3 часа назад», «вчера», «10 дек.» */
 export function listTime(t: number, now = Date.now()): string {
   return messageTime(t, now).replace(/, \d{1,2}:\d{2}$/, '');
-}
-
-/** Полная дата для подсказки: «11 декабря 2026 г., 00:10» */
-export function fullTime(t: number): string {
-  return new Date(t).toLocaleString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
 /** Показать другой вариант ответа: показанный уходит в versions, выбранный встаёт на его место. */

@@ -13,11 +13,13 @@ import type {
   ChatCompletionChunk,
   ChatCompletionRequest,
   ChatSummary,
+  FileChange,
   ArtifactSummary,
   GpuInfo,
   SetupInfo,
   SetupModel,
   ModelStatus,
+  NightState,
   Project,
   ProjectSummary,
   SearchResult,
@@ -25,11 +27,16 @@ import type {
   StoredChat,
   SynapaneApi,
   ToolResult,
+  CloudModel,
+  CloudState,
+  CloudUsageDay,
 } from './types';
-import { DEFAULT_SETTINGS, withDefaults } from './types';
-import { REPLIES_GENERAL, REPLY_ARTIFACT, REPLY_EDIT, REPLY_CODE, REPLY_IMAGE, REPLY_TABLE, SEED_CHATS, SEED_PROJECTS, SEED_FILES, type MockReply } from './mock-data';
+import { CLOUD_FULL, DEFAULT_SETTINGS, MAX_CLOUD_MODELS, inSpace, isCloudId, spaceOf, withDefaults, type Space } from './types';
+import { REPLIES_GENERAL, REPLY_ARTIFACT, REPLY_EDIT, REPLY_CODE, REPLY_IMAGE, REPLY_TABLE, SEED_CHATS, SEED_CLOUD_CHATS, SEED_PROJECTS, SEED_FILES, SEED_UNDO, type MockReply } from './mock-data';
 import { artifactsFromChats } from '../artifacts';
 import { applyMemory } from '../memory';
+import { diffText } from '../diff';
+import { mockCloudModels, mockCloudUsage, mockDays } from './mock-cloud';
 import { listChatSummaries, listProjectSummaries, searchChats } from './logic';
 
 const TOKENS_PER_SECOND = 15;
@@ -46,6 +53,15 @@ const GPU_OTHER = 900;
 let asleep = true;
 /** Synapane только запустился: модель ждёт выбора в окне запуска. */
 let idleStart = true;
+/** Модели по API: что подключено и добавлено. ?cloud — как будто уже подключили. */
+const cloudDemo = new URLSearchParams(window.location.search).has('cloud');
+let mockCloud: CloudState = {
+  connections: cloudDemo ? [{ service: 'openrouter', name: 'OpenRouter', hasKey: true }] : [],
+  models: cloudDemo ? mockCloudModels('openrouter').slice(0, 3) : [],
+  current: null,
+};
+/** Как на сервере: модель для новых чатов — включённая или первая из добавленных. */
+const cloudState = (): CloudState => structuredClone({ ...mockCloud, current: mockCloud.models.find((m) => m.id === mockCloud.current)?.id ?? mockCloud.models[0]?.id ?? null });
 /** До какого времени модель «пишет ответ» — видеокарта нагружена. */
 let busyUntil = 0;
 const gpuLoad: number[] = [];
@@ -70,16 +86,16 @@ const MOCK_MODELS: SetupModel[] = [
     thinking: true,
     tools: true,
     sizeMb: 26_454,
+    tableMb: 10_987,
     maxContext: 262_144,
     lora: MOCK_MODELS_DIR + '\\Qwen4-35B-A3B-Heretic-V2-DenseOnly.gguf',
   },
-  { path: MOCK_MODELS_DIR + '\\Qwen4-14B-Q4_K_M.gguf', name: 'Qwen4 14B', thinking: true, tools: true, sizeMb: 8_700, maxContext: 262_144 },
-  { path: MOCK_MODELS_DIR + '\\Gemma-3-12B-it-Q4_K_M.gguf', name: 'Gemma 3 12B it', sizeMb: 7_300, maxContext: 131_072 },
-  { path: MOCK_MODELS_DIR + '\\Qwen4-4B-Q8_0.gguf', name: 'Qwen4 4B', sizeMb: 4_100, maxContext: 32_768 },
+  { path: MOCK_MODELS_DIR + '\\gemma-4-12b-it-Q4_K_M.gguf', name: 'Gemma 4 12B', vision: true, thinking: true, tools: true, sizeMb: 6_750, maxContext: 262_144 },
+  { path: MOCK_MODELS_DIR + '\\Qwen3.5-9B-Q4_K_M.gguf', name: 'Qwen3.5 9B', vision: true, thinking: true, tools: true, sizeMb: 5_417, maxContext: 262_144 },
 ];
 /** ?fresh — мастер как на новом компьютере: ни llama-server, ни моделей (проверить скачивание). */
 const fresh = new URLSearchParams(window.location.search).has('fresh');
-const MOCK_CATALOG: CatalogModel[] = [
+const MOCK_CATALOG: CatalogModel[] = ([
   { id: 'qwen3.5-4b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Qwen3.5 4B', family: 'qwen', desc: 'Компактная модель для простых задач', sizeMb: 2614, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-4B' },
   { id: 'qwen3.5-9b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Qwen3.5 9B', family: 'qwen', desc: 'Сбалансированная модель на каждый день', sizeMb: 5417, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.5-9B' },
   { id: 'qwen3.8-27b', vision: true, thinking: true, tools: true, maxContext: 262144, quant: 'Q4_K_M', name: 'Qwen3.8 27B', family: 'qwen', desc: 'Глубокие рассуждения, умеренная скорость', sizeMb: 15797, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Qwen3.8-27B' },
@@ -91,24 +107,74 @@ const MOCK_CATALOG: CatalogModel[] = [
   { id: 'nemotron-3.5-bolt-e4b', vision: true, thinking: true, tools: true, maxContext: 131072, quant: 'Q4_K_XL', name: 'Nemotron 3.5 Bolt E4B', family: 'nvidia', desc: 'Компактная модель от NVIDIA', sizeMb: 4826, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=Nemotron-3.5-Bolt' },
   { id: 'lfm2.5-24b-a2b', vision: false, thinking: true, tools: true, maxContext: 131072, quant: 'Q4_K_XL', name: 'LFM2.5 24B A2B', family: 'liquid', desc: 'Максимальная скорость, работает только с текстом', sizeMb: 14188, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=LFM2.5-24B-A2B' },
   { id: 'glm-4.7-flash', vision: false, thinking: true, tools: true, maxContext: 202752, quant: 'Q4_K_XL', name: 'GLM-4.7-Flash 30B A3B', family: 'zhipu', desc: 'Сильна в коде и работе с инструментами, только текст', sizeMb: 16709, link: 'https://huggingface.co/models?library=gguf&sort=downloads&search=GLM-4.7-Flash' },
-];
+] as Omit<CatalogModel, 'builds'>[]).map((c) => {
+  // Сборки: легче основной, основная и две точнее — как на сервере, размеры примерные
+  const table = c.id.startsWith('qwen4-35b') ? 10_987 : 0;
+  const sized = (quant: string, k: number, main = false) => ({ id: main ? c.id : `${c.id}@${quant}`, quant, sizeMb: Math.round((c.sizeMb - table) * k) + table, ...(table ? { tableMb: table } : {}) });
+  return { ...c, builds: [sized(c.quant === 'IQ3_M' ? 'IQ2_M' : 'Q3_K_XL', 0.8), sized(c.quant!, 1, true), sized('Q6_K', 1.32), sized('Q8_0', 1.7)] };
+});
+const mockBuild = (id: string) => MOCK_CATALOG.flatMap((c) => c.builds).find((b) => b.id === id);
 /** Заглушка скачивания: полоска идёт около 8 секунд. */
 /** Модели для голоса (как на сервере); скачанных в заглушке сначала нет. */
 const MOCK_VOICE: VoiceModel[] = [
-  { id: 'gigaam-v4', name: 'GigaAM v4', author: 'Сбер', family: 'salute', link: 'https://huggingface.co/ai-sage/GigaAM-v4', desc: 'Лучшая точность для русского, сама ставит знаки препинания', langs: 'Русский, английский', sizeMb: 159 },
-  { id: 'zipformer-ru', name: 'Zipformer RU', author: 'k2', family: 'k2', link: 'https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-ru-2025-04-20', desc: 'Лёгкая модель для слабых компьютеров', langs: 'Русский', sizeMb: 57 },
-  { id: 'vosk-small-ru', name: 'Vosk Small RU', author: 'Alpha Cephei', family: 'vosk', link: 'https://huggingface.co/alphacep/vosk-model-small-ru', desc: 'Самая лёгкая, подойдёт любому компьютеру', langs: 'Русский', sizeMb: 23 },
+  { id: 'gigaam-v4', name: 'GigaAM v4', author: 'Сбер', family: 'salute', link: 'https://huggingface.co/ai-sage/GigaAM-v4', desc: 'Лучшая точность для русского, с пунктуацией', langs: 'Русский, английский', sizeMb: 159 },
+  { id: 'zipformer-ru', name: 'Zipformer RU', author: 'k2', family: 'k2', link: 'https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-ru-2025-04-20', desc: 'Лёгкая, для слабых процессоров', langs: 'Русский', sizeMb: 57 },
+  { id: 'vosk-small-ru', name: 'Vosk Small RU', author: 'Alpha Cephei', family: 'vosk', link: 'https://huggingface.co/alphacep/vosk-model-small-ru', desc: 'Минимальный размер', langs: 'Русский', sizeMb: 23 },
   { id: 'moonshine-base-en', name: 'Moonshine Base', author: 'Moonshine AI', family: 'moonshine', link: 'https://huggingface.co/moonshine-ai/moonshine-base', desc: 'Быстрая и точная для английского', langs: 'Английский', sizeMb: 106 },
 ];
 
-const MOCK_IMAGE: ImageModel[] = [
-  { id: 'z-image-turbo', name: 'Z-Image Turbo', author: 'Tongyi-MAI', family: 'tongyi', link: 'https://huggingface.co/Tongyi-MAI/Z-Image-Turbo', desc: 'Основная модель: быстрая, фотореалистичная', fits: true, sizeMb: 6387 },
-  { id: 'flux2-klein-4b', name: 'FLUX.2 klein 4B', author: 'Black Forest Labs', family: 'bfl', link: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', desc: 'Самая лёгкая и быстрая, для слабых видеокарт', fits: true, edit: true, sizeMb: 5187 },
-  { id: 'qwen-image-2.1-turbo', name: 'Qwen-Image 2.1 Turbo', author: 'Qwen', family: 'qwen', link: 'https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo', desc: 'Самая умелая, но тяжелее остальных', fits: false, edit: true, lettering: true, sizeMb: 13077 },
+const MOCK_TRANSLATE: VoiceModel[] = [
+  { id: 'firefox-ru-en', name: 'Firefox RU-EN', author: 'Mozilla', family: 'firefox', link: 'https://github.com/mozilla/translations', desc: 'Маленькая, переводит мгновенно', langs: 'Русский', sizeMb: 25 },
 ];
+
+const MOCK_IMAGE: ImageModel[] = [
+  { id: 'z-image-turbo', name: 'Z-Image Turbo', author: 'Tongyi-MAI', family: 'tongyi', link: 'https://huggingface.co/Tongyi-MAI/Z-Image-Turbo', desc: 'Быстрая, фотореалистичная', fits: true, sizeMb: 6387 },
+  { id: 'flux2-klein-4b', name: 'FLUX.2 klein 4B', author: 'Black Forest Labs', family: 'bfl', link: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', desc: 'Самая лёгкая и быстрая, для слабых видеокарт', fits: true, edit: true, sizeMb: 5187 },
+  { id: 'flux3-klein', name: 'FLUX 3 Image Klein', author: 'Black Forest Labs', family: 'bfl', link: 'https://huggingface.co/black-forest-labs/flux-3-image-klein', desc: 'Рисует и правит изображения по образцам', fits: true, edit: true, lettering: true, sizeMb: 6451 },
+  { id: 'qwen-image-2.1-turbo', name: 'Qwen-Image 2.1 Turbo', author: 'Qwen', family: 'qwen', link: 'https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo', desc: 'Больше всего возможностей, самая тяжёлая', fits: false, edit: true, lettering: true, sizeMb: 13077 },
+];
+// Как у помощника: одна модель — несколько сборок подряд, от лёгкой к точной
+const buildsFor = (id: string, main: string, more: [quant: string, mb: number][]) => {
+  const i = MOCK_IMAGE.findIndex((m) => m.id === id);
+  const m = MOCK_IMAGE[i];
+  const all = [{ ...m, base: id, quant: main }, ...more.map(([quant, sizeMb]) => ({ ...m, id: `${id}@${quant}`, base: id, quant, sizeMb }))];
+  MOCK_IMAGE.splice(i, 1, ...all.sort((a, b) => a.sizeMb - b.sizeMb));
+};
+buildsFor('z-image-turbo', 'Q4_K', [['Q6_K', 7721], ['Q8_0', 8975]]);
+buildsFor('flux2-klein-4b', 'Q4_K_M', [['Q6_K', 5954], ['Q8_0', 6804]]);
+buildsFor('flux3-klein', 'Q4_K_XL', [['Q6_K', 7281], ['Q8_0', 8514]]);
+// Одна модель для картинок уже скачана: видна страница с полем ввода, а не предложение скачать
+if (!fresh) MOCK_IMAGE[0].path = MOCK_MODELS_DIR + '\\z-image-turbo-Q4_K.gguf';
 /** Галерея заглушки: картинки — цветные градиенты (SVG), рисуются за пару секунд. */
 const mockGallery: (GalleryImage & { url: string })[] = [];
 let mockUpdateAt = 0;
+let mockBuildNo = 13120;
+
+// Ночной режим: ?night=count — идёт отсчёт, ?night=done — работа закончена
+const NIGHT = new URLSearchParams(location.search).get('night');
+const mockPrograms = [
+  { name: 'Discord', mb: 1164, gpuMb: 92 },
+  { name: 'Steam', mb: 538, gpuMb: 83 },
+  { name: 'Overwolf', mb: 420, gpuMb: 121 },
+  { name: 'WhatsApp', mb: 312, gpuMb: 44 },
+  { name: 'Wallpaper Engine', mb: 38, gpuMb: 266 },
+  { name: 'Microsoft Word', mb: 264, gpuMb: 0 },
+  { name: 'Spotify', mb: 236, gpuMb: 31 },
+].map((x) => ({ ...x, id: x.name, icon: null, picked: false }));
+let mockNight: NightState = {
+  on: NIGHT === 'count',
+  finish: 'sleep',
+  since: NIGHT === 'count' ? Date.now() - 4 * 3600_000 : null,
+  closing: null,
+  closed: NIGHT ? mockPrograms.slice(0, 4).map(({ name, icon }) => ({ name, icon })) : [],
+  stayed: [],
+  freedMb: 0,
+  freedGpuMb: 0,
+  doneAt: NIGHT === 'done' ? Date.now() - 5 * 3600_000 : null,
+  actAt: NIGHT === 'count' ? Date.now() + 60_000 : null,
+};
+let tellNight: (s: NightState) => void = () => {};
+const setMockNight = (p: Partial<NightState>) => tellNight((mockNight = { ...mockNight, ...p }));
 const mockImageJobs = new Map<string, ImageJob & { cancel?: boolean }>();
 const SHAPES = { square: [1024, 1024], portrait: [832, 1216], landscape: [1216, 832] } as const;
 function mockPicture(prompt: string, w: number, h: number) {
@@ -122,9 +188,9 @@ function mockPicture(prompt: string, w: number, h: number) {
 
 const mockJobs = new Map<string, DownloadState>();
 function mockDownload(id: string) {
-  const voice = MOCK_VOICE.find((v) => v.id === id);
+  const voice = [...MOCK_VOICE, ...MOCK_TRANSLATE].find((v) => v.id === id);
   const image = MOCK_IMAGE.find((v) => v.id === id);
-  const totalMb = id === 'server' ? 624 : (voice?.sizeMb ?? image?.sizeMb ?? MOCK_CATALOG.find((c) => c.id === id)?.sizeMb ?? 1000);
+  const totalMb = id === 'server' ? 624 : (voice?.sizeMb ?? image?.sizeMb ?? mockBuild(id)?.sizeMb ?? 1000);
   const job: DownloadState = { id, state: 'running', doneMb: mockJobs.get(id)?.doneMb ?? 0, totalMb };
   mockJobs.set(id, job);
   const t = window.setInterval(() => {
@@ -133,15 +199,16 @@ function mockDownload(id: string) {
     if (job.doneMb >= totalMb) {
       window.clearInterval(t);
       job.state = 'done';
-      job.path = id === 'server' ? 'C:\\Synapane\\data\\llama.cpp\\llama-server.exe' : `C:\\Synapane\\data\\models\\${id}\\${id}.gguf`;
-      const item = voice ?? image ?? MOCK_CATALOG.find((x) => x.id === id);
+      job.path = id === 'server' ? 'C:\\Synapane\\data\\llama.cpp\\llama-server.exe' : `C:\\Synapane\\data\\models\\${id.split('@')[0]}\\${id.split('@')[0]}-${mockBuild(id)?.quant ?? 'Q4_K_M'}.gguf`;
+      const item = voice ?? image ?? mockBuild(id);
       if (item) item.diskMb = totalMb;
       if (voice) voice.path = `C:\\Synapane\\data\\voice\\${id}`;
       if (image) image.path = `C:\\Synapane\\data\\images\\models\\diffusion_models\\${id}.gguf`;
       else if (!voice && id !== 'server') {
-        const c = MOCK_CATALOG.find((x) => x.id === id)!;
-        c.path = job.path;
-        MOCK_MODELS.push({ path: job.path, name: c.name, sizeMb: c.sizeMb });
+        const c = MOCK_CATALOG.find((x) => x.id === id.split('@')[0])!;
+        const b = mockBuild(id)!;
+        b.path = job.path;
+        MOCK_MODELS.push({ path: job.path, name: c.name, sizeMb: b.sizeMb, tableMb: b.tableMb });
       }
     }
   }, 500);
@@ -155,6 +222,9 @@ let mockLora: string | null = null;
 /** Настройку прошли — в этой вкладке больше не показываем (перезагрузка страницы её не сбрасывает). */
 const setupDone = () => sessionStorage.getItem('mock-setup-done') === '1' || new URLSearchParams(window.location.search).has('skip-setup');
 
+/** Модель на компьютере настроена (в мастере выбрали не только API). */
+const localDone = () => sessionStorage.getItem('mock-no-local') !== '1';
+
 const wakeMock = () => {
   if (!asleep) return;
   asleep = false;
@@ -166,7 +236,32 @@ const wakeMock = () => {
 let facts: string[] = [];
 const chats = new Map<string, StoredChat>(SEED_CHATS.map((c) => [c.id, structuredClone(c)]));
 const projects = new Map<string, Project>(SEED_PROJECTS.map((p) => [p.id, structuredClone(p)]));
-let settings: Settings = structuredClone(DEFAULT_SETTINGS);
+if (cloudDemo) {
+  // Несколько чатов по API и проект, который виден в обоих режимах
+  for (const c of SEED_CLOUD_CHATS) chats.set(c.id, structuredClone(c));
+  for (const [id, k] of [['api-parser', 1], ['api-letter', 2], ['bot-remind', 0], ['seed-3', 2], ['seed-4', 1]] as const) {
+    const c = chats.get(id)!;
+    const m = mockCloud.models[k];
+    // Облачная модель быстрее, под ответом стоит его цена
+    for (const a of c.messages)
+      if (a.stats) {
+        const tokensPerSecond = a.stats.tokensPerSecond * 2.3;
+        const durationMs = Math.round((a.stats.tokens / tokensPerSecond) * 1000) + 900;
+        a.stats = { ...a.stats, model: m.id, tokensPerSecond, durationMs, cost: (1400 * m.priceIn! + a.stats.tokens * m.priceOut!) / 1e6 };
+        a.reasoningMs = 900;
+      }
+    chats.set(id, { ...c, space: 'api', model: m.id });
+  }
+  projects.set('p-bot', { ...projects.get('p-bot')!, spaces: ['local', 'api'] });
+}
+/** Режим, который открыла настройка: перезагрузка страницы его не сбрасывает. */
+const savedSpace: Space = sessionStorage.getItem('mock-space') === 'api' ? 'api' : 'local';
+let settings: Settings = withDefaults({
+  ...DEFAULT_SETTINGS,
+  ui: { ...DEFAULT_SETTINGS.ui, space: savedSpace },
+  model: { ...DEFAULT_SETTINGS.model, setupDone: setupDone() },
+  images: { model: fresh ? null : MOCK_IMAGE[0].id, translator: null },
+});
 let generalIndex = 0;
 
 const noBoost = new URLSearchParams(window.location.search).has('no-boost');
@@ -298,6 +393,45 @@ function memoryReply(req: ChatCompletionRequest): AgentReply | null {
   return { reasoning: 'Просят запомнить.', content: '', toolCalls: [{ name: 'remember', args: { fact } }] };
 }
 
+/** Интернет в заглушке: поиск, страница, ответ со ссылками. */
+const MOCK_LINKS = [
+  { title: 'Что нового в llama.cpp: релизы за декабрь', url: 'https://github.com/ggml-org/llama.cpp/releases' },
+  { title: 'Обзор MoE-моделей 2026 года', url: 'https://habr.com/ru/articles/900001/' },
+  { title: 'Квантование: как выбрать формат', url: 'https://huggingface.co/docs/hub/gguf' },
+];
+function webReply(req: ChatCompletionRequest): AgentReply | null {
+  if (!req.tools?.some((t) => t.function.name === 'web_search')) return null;
+  const at = req.messages.map((m) => m.role).lastIndexOf('user');
+  const text = textOf(req.messages[at]);
+  if (!/найди|интернет|новост|погод|курс|открой|что нового/i.test(text)) return null;
+  const round = req.messages.slice(at + 1).filter((m) => m.role === 'assistant').length;
+  const own = /открой\s+(\S+)/i.exec(text)?.[1];
+  if (own && round === 0) return { reasoning: 'Просят открыть сайт.', content: '', toolCalls: [{ name: 'web_open', args: { url: /незнаком/i.test(text) ? 'https://example.org/page?from=chat' : own } }] };
+  if (own) return { reasoning: '', content: 'Прочитал. На странице коротко описано, для чего нужен сайт.' };
+  if (round === 0) return { reasoning: 'Нужны свежие сведения, поищу.', content: '', toolCalls: [{ name: 'web_search', args: { query: text.slice(0, 80) } }] };
+  if (round === 1) return { reasoning: 'Открою две первые страницы.', content: '', toolCalls: MOCK_LINKS.slice(0, 2).map((l) => ({ name: 'web_open', args: { url: l.url } })) };
+  return {
+    reasoning: 'Сведений достаточно.',
+    content: `В декабрьских сборках ускорили работу MoE-моделей: эксперты, которые нужны чаще, держатся в видеопамяти.\n\nИсточники:\n${MOCK_LINKS.slice(0, 2).map((l) => `- [${l.title}](${l.url})`).join('\n')}`,
+  };
+}
+
+/** Работа в несколько этапов: список задач обновляется после каждого этапа. */
+const TASK_STEPS = ['Добавить раздел с отзывами', 'Оформить карточки отзывов', 'Сделать кнопку «Показать ещё»', 'Проверить страницу'];
+function tasksReply(req: ChatCompletionRequest): AgentReply | null {
+  const at = req.messages.map((m) => m.role).lastIndexOf('user');
+  const round = req.messages.slice(at + 1).filter((m) => m.role === 'assistant').length;
+  const tasks = (done: number) => ({ name: 'update_tasks', args: { tasks: TASK_STEPS.map((text, i) => ({ text, status: i < done ? 'done' : i === done ? 'doing' : 'todo' })) } });
+  if (!req.tools?.some((t) => t.function.name === 'write_file')) return null;
+  if (!/раздел с отзывами/i.test(textOf(req.messages[at]))) return null;
+  if (round === 0) return { reasoning: '', content: 'Начинаю с разметки.', toolCalls: [tasks(0), { name: 'search_files', args: { query: 'footer' } }] };
+  if (round === 1) return { reasoning: '', content: '', toolCalls: [{ name: 'write_file', args: { path: 'reviews.html', content: '<section class="reviews">\n  <h2>Отзывы</h2>\n</section>\n' } }, tasks(1)] };
+  if (round === 2) return { reasoning: '', content: 'Раздел готов, теперь стили.', toolCalls: [{ name: 'write_file', args: { path: 'reviews.css', content: '.reviews {\n  display: grid;\n  gap: 16px;\n}\n' } }, tasks(2)] };
+  if (round === 3) return { reasoning: '', content: '', toolCalls: [{ name: 'write_file', args: { path: 'script.js', content: DEMO_JS } }, tasks(3)] };
+  if (round === 4) return { reasoning: '', content: '', toolCalls: [tasks(4)] };
+  return { reasoning: '', content: 'Раздел с отзывами готов: три карточки и кнопка «Показать ещё». Остальная страница не изменилась.' };
+}
+
 /** Что «модель» делает на этом шаге — по истории после последнего сообщения пользователя. */
 function agentReply(messages: ApiMessage[]): AgentReply {
   const lastUser = messages.map((m) => m.role).lastIndexOf('user');
@@ -384,8 +518,10 @@ function agentReply(messages: ApiMessage[]): AgentReply {
   };
 }
 
+const DOC_FILE = /\.(docx|xlsx|pptx|pdf)$/i;
+
 /** Откат в заглушке: id ответа → прежнее содержимое файлов (undefined — файла не было). */
-const mockUndo = new Map<string, { folder: string; path: string; prev: string | undefined }[]>();
+const mockUndo = new Map<string, { folder: string; path: string; prev: string | undefined }[]>(Object.entries(structuredClone(SEED_UNDO)));
 
 const MOCK_COMMANDS: Record<string, string> = {
   create: 'Scaffolding project in C:\\Users\\user\\Documents\\Synapane\\test\\my-app...\n\nDone. Now run:\n\n  cd my-app\n  npm install\n  npm run dev',
@@ -455,6 +591,11 @@ function mockRunTool(folder: string, name: string, args: unknown, turn?: string)
       const list = [...files.keys()].sort();
       return { ok: true, output: 'Рабочая папка:\n' + (list.length ? list.map((f) => `${f} (${files.get(f)!.length} Б)`).join('\n') : '(пусто)'), info: { entries: list.length } };
     }
+    case 'search_files': {
+      const words = String(a.query ?? '').toLowerCase().split('|').map((w) => w.trim()).filter(Boolean);
+      const out = [...files].flatMap(([f, t]) => t.split('\n').map((l, i) => [f, i + 1, l.trim()] as const)).filter(([, , l]) => words.some((w) => l.toLowerCase().includes(w)));
+      return { ok: true, output: `Найдено: ${out.length} строк.\n` + out.slice(0, 20).map(([f, n, l]) => `${f}:${n}: ${l}`).join('\n'), info: { entries: out.length } };
+    }
     case 'read_file': {
       const t = files.get(p);
       if (t === undefined) return { ok: false, output: `Файла «${p}» нет. Посмотри, что есть в папке (list_files).` };
@@ -481,7 +622,7 @@ function mockRunTool(folder: string, name: string, args: unknown, turn?: string)
   return { ok: false, output: `Инструмента ${name} нет.` };
 }
 
-function sseStream(reply: AgentReply, signal: AbortSignal, promptTokens: number): ReadableStream<Uint8Array> {
+function sseStream(reply: AgentReply, signal: AbortSignal, promptTokens: number, cloud?: CloudModel): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
   const id = 'chatcmpl-mock-' + Math.random().toString(36).slice(2);
   const created = Math.floor(Date.now() / 1000);
@@ -551,6 +692,7 @@ function sseStream(reply: AgentReply, signal: AbortSignal, promptTokens: number)
               predicted_ms: ms,
               predicted_per_second: (n / ms) * 1000,
             },
+            ...(cloud?.priceOut ? { cost: (promptTokens * cloud.priceIn! + n * cloud.priceOut) / 1e6 } : {}),
           } satisfies ChatCompletionChunk)}\n\n`,
         ),
       );
@@ -573,13 +715,13 @@ export const mockApi: SynapaneApi = {
           'error during build:\nError: Found another Vite build process for this project (PID 12928).\nPass --bypass-lock to bypass this check.\n    at scanCommandLocks (file:///C:/synapane/node_modules/vite/dist/node/cli.js:741:9)\n    at async Object.publish (file:///C:/synapane/node_modules/vite/dist/node/cli.js:808:4)\n    at async createCommandLock (file:///C:/synapane/node_modules/vite/dist/node/cli.js:846:2)',
       };
     }
-    if (!setupDone()) return { state: 'setup' };
+    if (!setupDone() || !localDone()) return { state: 'setup' };
     if (idleStart && asleep) return { state: 'ready', model: mockModelName, contextSize: 8192 * settings.model.contextScale, baseContextSize: 8192, asleep: true, idle: true };
     const elapsed = Date.now() - startedAt;
     if (elapsed < loadingMs) {
       const progress = elapsed / loadingMs;
       const message =
-        progress < 0.1 ? 'Запускаю llama-server…' : progress < 0.85 ? 'Читаю модель с диска…' : progress < 0.92 ? 'Готовлю память модели…' : 'Почти готово…';
+        progress < 0.1 ? 'Запускаю llama-server…' : progress < 0.85 ? 'Читаю модель с диска…' : progress < 0.92 ? 'Готовлю контекст…' : 'Почти готово…';
       return { state: 'loading', progress, message };
     }
     // Заглушка изображает модель автора; настоящий сервер спросит это у llama-server
@@ -610,6 +752,7 @@ export const mockApi: SynapaneApi = {
       name: settings.profile.name,
       catalog: MOCK_CATALOG,
       downloads: [...mockJobs.values()],
+      use: !settings.model.setupDone ? null : !mockCloud.connections.length ? 'local' : localDone() ? 'both' : 'api',
     };
   },
   async startDownload(id) {
@@ -618,12 +761,104 @@ export const mockApi: SynapaneApi = {
   },
   async switchModel(model) {
     await delay(300);
+    if (isCloudId(model)) {
+      const m = mockCloud.models.find((x) => x.id === model) ?? mockCloudModels(model.split(':')[0] as CloudModel['service']).find((x) => x.id === model);
+      if (m && !mockCloud.models.includes(m) && mockCloud.models.length >= MAX_CLOUD_MODELS) throw new Error(CLOUD_FULL);
+      if (m && !mockCloud.models.includes(m)) mockCloud = { ...mockCloud, models: [...mockCloud.models, m] };
+      mockCloud = { ...mockCloud, current: model };
+      return;
+    }
     mockCurrent = model;
     mockLora = null;
     mockModelName = MOCK_MODELS.find((m) => m.path === model)?.name ?? model;
     asleep = false;
     idleStart = false;
     startedAt = Date.now();
+  },
+  async getCloud() {
+    return cloudState();
+  },
+  async connectCloud(service, key, url) {
+    await delay(700);
+    // Подходит любой ключ, кроме слишком короткого: так видно и ошибку
+    if (service !== 'custom' && key.trim().length < 8) throw new Error('Сервис не принял этот ключ. Проверьте, что он скопирован целиком.');
+    const name = service === 'openrouter' ? 'OpenRouter' : service === 'openai' ? 'OpenAI' : (url ?? '').replace(/^https?:\/\//, '').split('/')[0].replace(/^api\.deepseek\.com$/, 'DeepSeek');
+    mockCloud = { ...mockCloud, connections: [...mockCloud.connections.filter((c) => c.service !== service), { service, name, hasKey: !!key.trim() }] };
+    return cloudState();
+  },
+  async copyCloudKey() {
+    await delay(300);
+    return cloudState();
+  },
+  async disconnectCloud(service) {
+    await delay(200);
+    mockCloud = {
+      ...mockCloud,
+      connections: mockCloud.connections.filter((c) => c.service !== service),
+      models: mockCloud.models.filter((m) => m.service !== service),
+    };
+    return cloudState();
+  },
+  async listCloudModels(service) {
+    await delay(500);
+    return mockCloudModels(service);
+  },
+  async removeCloudModel(id) {
+    mockCloud = { ...mockCloud, models: mockCloud.models.filter((m) => m.id !== id) };
+    return cloudState();
+  },
+  async shareUsage() {
+    return { device: 'mock-device', days: {} };
+  },
+  async takeUsage() {
+    return { added: false };
+  },
+  async getCloudUsage() {
+    if (!mockCloud.connections.length) return [];
+    return mockCloudUsage();
+  },
+  async getCloudChatCosts() {
+    if (!mockCloud.connections.length) return [];
+    // Доли расходов каждого дня: сумма по чатам не больше, чем за день целиком
+    const list = [...chats.values()].filter((c) => c.space === 'api');
+    return mockCloudUsage().flatMap((d, i) => {
+      const cost = d.models.reduce((n, m) => n + m.cost!, 0);
+      const requests = d.models.reduce((n, m) => n + m.requests, 0);
+      const alive = list.filter((c) => new Date(c.createdAt).toLocaleDateString('sv-SE') <= d.date);
+      return [0.45, 0.25].flatMap((part, k) => {
+        const c = alive[(i + k) % (alive.length || 1)];
+        return c && (k === 0 || alive.length > 1) ? [{ id: c.id, title: c.title, date: d.date, answers: Math.ceil(requests * part * 0.4), cost: cost * part }] : [];
+      });
+    });
+  },
+  async getLocalUsage() {
+    // Модель, доля дней, когда она нужна, ответов в день, скорость на RTX 4070
+    const habits: [string, number, number, number][] = [
+      ['Qwen4 35B A3B Heretic', 0.9, 17, 37],
+      ['Gemma 4 12B', 0.45, 7, 44],
+      ['Qwen3.5 9B', 0.35, 9, 63],
+    ];
+    return mockDays(60, (day, rnd) =>
+      habits.flatMap(([name, often, usual, speed], k) => {
+        if (rnd(k) > often) return [];
+        const answers = Math.max(1, Math.round(usual * day * (0.4 + rnd(k + 40) * 1.2)));
+        const tokensOut = Math.round(answers * (420 + rnd(k + 50) * 760));
+        return [{ name, answers, tokensIn: Math.round(tokensOut * (3 + rnd(k + 60) * 4)), tokensOut, ms: Math.round((tokensOut / (speed * (0.94 + rnd(k + 70) * 0.12))) * 1000) }];
+      }),
+    );
+  },
+  async getCloudBalance() {
+    await delay(300);
+    return mockCloud.connections.some((c) => c.name === 'DeepSeek') ? { usd: 1.94, cny: 0 } : null;
+  },
+  async getCloudKey() {
+    await delay(300);
+    if (!mockCloud.connections.some((c) => c.service === 'openrouter')) return null;
+    // Сумма та же, что в расходах по дням; лимит считается с первого числа
+    const month = new Date().toLocaleDateString('sv-SE').slice(0, 7);
+    const sum = (days: CloudUsageDay[]) => days.reduce((n, d) => n + d.models.reduce((k, m) => k + (m.cost ?? 0), 0), 0);
+    const days = mockCloudUsage();
+    return { total: sum(days), limit: 20, left: 20 - sum(days.filter((d) => d.date.startsWith(month))), reset: 'monthly' as const, freeUsed: 12, freeLimit: 50 };
   },
   async setLora(on) {
     await delay(300);
@@ -633,7 +868,7 @@ export const mockApi: SynapaneApi = {
   async deleteModel(id) {
     await delay(400);
     mockJobs.delete(id);
-    const m = [...MOCK_VOICE, ...MOCK_IMAGE, ...MOCK_CATALOG].find((x) => x.id === id);
+    const m = [...MOCK_VOICE, ...MOCK_TRANSLATE, ...MOCK_IMAGE, ...MOCK_CATALOG.flatMap((c) => c.builds)].find((x) => x.id === id);
     const at = MOCK_MODELS.findIndex((x) => x.path === m?.path);
     if (at >= 0) MOCK_MODELS.splice(at, 1);
     delete m?.path;
@@ -643,6 +878,14 @@ export const mockApi: SynapaneApi = {
   },
   async getVoiceModels() {
     return MOCK_VOICE.map((v) => ({ ...v }));
+  },
+  async getTranslators() {
+    return MOCK_TRANSLATE.map((v) => ({ ...v }));
+  },
+  async translate(text) {
+    await delay(900);
+    if (!MOCK_TRANSLATE.some((v) => v.id === settings.images.translator && v.path)) throw new Error('Модель для перевода не скачана.');
+    return /кот|кош/i.test(text) ? 'A ginger cat in a scarf sits on a windowsill, snow outside the window' : 'A cozy cafe on a rainy evening, warm light in the windows';
   },
   async transcribe(samples) {
     // Заглушка не слышит: отвечаем примером, по длине записи понятно, что звук дошёл
@@ -657,7 +900,7 @@ export const mockApi: SynapaneApi = {
   async drawImage(prompt, shape, label, edit) {
     const model = MOCK_IMAGE.find((m) => m.id === settings.images.model && m.path);
     if (!model) throw new Error('Модель для картинок не выбрана. Скачайте её на странице «Модели».');
-    if (!prompt.trim()) throw new Error('Пустое описание картинки.');
+    if (!prompt.trim()) throw new Error('Пустой промпт.');
     const id = Date.now().toString(36);
     const job: ImageJob & { cancel?: boolean } = { id, state: 'running', stage: 'unloading' };
     mockImageJobs.set(id, job);
@@ -720,16 +963,27 @@ export const mockApi: SynapaneApi = {
   },
   async finishSetup(c) {
     await delay(400);
-    mockCurrent = c.model;
-    mockModelName = MOCK_MODELS.find((m) => m.path === c.model)?.name ?? c.model.split(/[\\/]/).pop()!.replace(/\.gguf$/i, '');
-    settings = {
+    const { local } = c;
+    settings = withDefaults({
       ...settings,
-      ui: { ...settings.ui, openIn: c.openIn },
+      ui: { ...settings.ui, openIn: c.openIn, ...(c.use ? { space: c.use === 'api' ? ('api' as const) : ('local' as const) } : {}) },
       profile: { ...settings.profile, name: c.name.trim() },
-      model: { ...settings.model, contextScale: c.contextScale, setupDone: true },
+      model: { ...settings.model, ...(local ? { contextScale: local.contextScale } : {}), setupDone: true },
       ...(c.voice !== undefined ? { voice: { ...settings.voice, model: c.voice } } : {}),
-    };
+    });
     sessionStorage.setItem('mock-setup-done', '1');
+    sessionStorage.setItem('mock-space', settings.ui.space);
+    if (!local) {
+      if (!mockCurrent) sessionStorage.setItem('mock-no-local', '1');
+      return;
+    }
+    sessionStorage.removeItem('mock-no-local');
+    mockCurrent = local.model;
+    mockModelName = MOCK_MODELS.find((m) => m.path === local.model)?.name ?? local.model.split(/[\\/]/).pop()!.replace(/\.gguf$/i, '');
+    idleStart = false;
+    // Выбрали оба режима — модель ждёт первого сообщения
+    asleep = c.use === 'both';
+    if (asleep) return;
     startedAt = Date.now();
     loadingMs = 3000;
   },
@@ -757,8 +1011,9 @@ export const mockApi: SynapaneApi = {
     wakeMock();
   },
 
-  async chatCompletions(req: ChatCompletionRequest, signal: AbortSignal) {
-    if (asleep) {
+  async chatCompletions(req, signal, opts) {
+    const cloudModel = opts?.cloud;
+    if (asleep && !cloudModel) {
       wakeMock();
       await delay(loadingMs);
     }
@@ -784,12 +1039,12 @@ export const mockApi: SynapaneApi = {
     }
     // «Запомни, что…»: модель вызывает remember; один только этот инструмент агентом чат не делает
     const memoryCall = memoryReply(req);
-    const reply: AgentReply = memoryCall ?? (req.tools?.some((t) => t.function.name !== 'remember') ? agentReply(req.messages) : pickReply(req.messages.filter((m) => m.role !== 'system')));
+    const reply: AgentReply = memoryCall ?? webReply(req) ?? (req.tools?.some((t) => !/^(remember|web_)/.test(t.function.name)) ? (tasksReply(req) ?? agentReply(req.messages)) : pickReply(req.messages.filter((m) => m.role !== 'system')));
     const noThinking = req.chat_template_kwargs?.enable_thinking === false;
     // Размер запроса считаем так же, как модель: примерно 3,5 символа на токен
     const promptTokens = Math.round(JSON.stringify(req.messages).length / 3.5);
-    busyUntil = Date.now() + 1500 + ((reply.reasoning?.length ?? 0) + (reply.content?.length ?? 0)) / 3.5 / TOKENS_PER_SECOND * 1000;
-    return sseStream(noThinking ? { ...reply, reasoning: '' } : reply, signal, promptTokens);
+    if (!cloudModel) busyUntil = Date.now() + 1500 + ((reply.reasoning?.length ?? 0) + (reply.content?.length ?? 0)) / 3.5 / TOKENS_PER_SECOND * 1000;
+    return sseStream(noThinking ? { ...reply, reasoning: '' } : reply, signal, promptTokens, mockCloud.models.find((m) => m.id === cloudModel));
   },
 
   async listChats(): Promise<ChatSummary[]> {
@@ -800,6 +1055,9 @@ export const mockApi: SynapaneApi = {
     return c ? structuredClone(c) : null;
   },
   keepImage: async (dataUrl) => dataUrl,
+  keepDoc: async (file) => URL.createObjectURL(file) + '#' + (DOC_FILE.exec(file.name)?.[0].toLowerCase() ?? '.pdf'),
+  docUrl: (doc) => doc,
+  openDoc: async () => {},
   async saveChat(chat) {
     chats.set(chat.id, structuredClone(chat));
   },
@@ -819,9 +1077,13 @@ export const mockApi: SynapaneApi = {
   async saveProject(p) {
     projects.set(p.id, structuredClone(p));
   },
-  async deleteProject(id) {
-    projects.delete(id);
-    for (const c of chats.values()) if (c.projectId === id) delete c.projectId;
+  async deleteProject(id, space) {
+    const p = projects.get(id);
+    const other: Space = space === 'api' ? 'local' : 'api';
+    const stays = !!p && inSpace(p, space) && inSpace(p, other);
+    if (stays) projects.set(id, { ...p, spaces: [other] });
+    else projects.delete(id);
+    for (const c of chats.values()) if (c.projectId === id && (!stays || spaceOf(c) === space)) delete c.projectId;
   },
 
   async listArtifacts(): Promise<ArtifactSummary[]> {
@@ -854,6 +1116,15 @@ export const mockApi: SynapaneApi = {
   },
   async listFolders() {
     return [...mockFolders];
+  },
+  async runWebTool(name, args, _space, signal) {
+    await delay(900);
+    if (signal?.aborted) throw new DOMException('Остановлено', 'AbortError');
+    if (name === 'web_search')
+      return { ok: true, output: MOCK_LINKS.map((l, i) => `${i + 1}. ${l.title}\n${l.url}`).join('\n\n'), info: { entries: MOCK_LINKS.length, links: MOCK_LINKS } };
+    const url = String((args as { url?: string }).url ?? '');
+    const title = MOCK_LINKS.find((l) => l.url === url)?.title ?? 'Пример страницы';
+    return { ok: true, output: `Заголовок: ${title}\nАдрес: ${url}\n\nТекст страницы.`, info: { links: [{ title, url }] } };
   },
   async runTool(folder, name, args, opts) {
     // Команды «идут» подольше — видно строку «Выполняю…»
@@ -892,9 +1163,62 @@ export const mockApi: SynapaneApi = {
     mockUndo.delete(turn);
     return { restored: list.map((e) => e.path), failed: [] };
   },
+  async folderFiles(folder) {
+    return [...filesOf(folder).keys()].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  },
+  async listFolder(folder, path) {
+    const prefix = path ? path + '/' : '';
+    const seen = new Map<string, boolean>();
+    for (const f of filesOf(folder).keys()) {
+      if (!f.startsWith(prefix)) continue;
+      const [name, ...rest] = f.slice(prefix.length).split('/');
+      seen.set(name, rest.length > 0);
+    }
+    const entries = [...seen].map(([name, dir]) => ({ name, dir })).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    return { entries, more: 0 };
+  },
+  async readFile(folder, path) {
+    const text = filesOf(folder).get(path);
+    if (text === undefined) return { kind: 'gone' };
+    if (/\.svg$/i.test(path)) return { kind: 'image' };
+    return DOC_FILE.test(path) ? { kind: 'binary' } : { kind: 'text', text };
+  },
+  async getChanges(folder, turns) {
+    const first = new Map<string, string | undefined>();
+    for (const t of turns) for (const e of mockUndo.get(t) ?? []) if (e.folder === folder && !first.has(e.path)) first.set(e.path, e.prev);
+    const out: FileChange[] = [];
+    for (const [path, prev] of first) {
+      const now = filesOf(folder).get(path);
+      if (prev === now) continue;
+      const status = prev === undefined ? 'new' : now === undefined ? 'deleted' : 'edited';
+      if (DOC_FILE.test(path)) out.push({ path, status, noText: true, added: 0, removed: 0, hunks: [] });
+      else out.push({ path, status, ...diffText(prev ?? '', now ?? '') });
+    }
+    // Тот же текст исчез в одном месте и появился в другом — файл перенесли
+    for (const c of out.filter((x) => x.status === 'new')) {
+      const i = out.findIndex((x) => x.status === 'deleted' && first.get(x.path) === filesOf(folder).get(c.path));
+      if (i >= 0) Object.assign(c, { status: 'moved', from: out.splice(i, 1)[0].path, added: 0, removed: 0, hunks: [] });
+    }
+    return out.sort((a, b) => a.path.localeCompare(b.path));
+  },
+  async revertChanges(folder, turns, only) {
+    const restored: string[] = [];
+    for (const c of await this.getChanges(folder, turns)) {
+      if (only && c.path !== only) continue;
+      for (const path of c.from ? [c.path, c.from] : [c.path]) {
+        const prev = turns.flatMap((t) => mockUndo.get(t) ?? []).find((e) => e.folder === folder && e.path === path)?.prev;
+        if (prev === undefined) filesOf(folder).delete(path);
+        else filesOf(folder).set(path, prev);
+      }
+      restored.push(c.path);
+    }
+    return { restored, failed: [] };
+  },
   previewUrl(folder, path = 'index.html') {
     // Заглушка: собираем страницу из виртуального диска в один файл (стили и скрипт — внутрь)
     const files = filesOf(folder);
+    // «#» в конце: к адресу картинки окно дописывает номер версии
+    if (/\.svg$/i.test(path)) return 'data:image/svg+xml,' + encodeURIComponent(files.get(path) ?? '') + '#';
     let html = files.get(path) ?? '<p style="font-family:sans-serif">Файла нет</p>';
     html = html.replace(/<link[^>]+href="([^"]+\.css)"[^>]*>/g, (m, f) => (files.has(f) ? `<style>${files.get(f)}</style>` : m));
     html = html.replace(/<script[^>]+src="([^"]+\.js)"[^>]*><\/script>/g, (m, f) => (files.has(f) ? `<script>${files.get(f)}</script>` : m));
@@ -912,9 +1236,48 @@ export const mockApi: SynapaneApi = {
     settings = structuredClone(s);
   },
 
+  async getEngine() {
+    return { build: mockBuildNo };
+  },
+  async checkEngine() {
+    await delay(700);
+    return { build: mockBuildNo, latest: 13706, sizeMb: 624 };
+  },
+  async updateEngine() {
+    mockDownload('server');
+    window.setTimeout(() => (mockBuildNo = 13706), 7900);
+  },
+  async getNight() {
+    return mockNight;
+  },
+  async nightPrograms() {
+    await delay(900);
+    return { battery: false, list: mockPrograms.map((x) => ({ ...x })) };
+  },
+  async night(q) {
+    if (q.do === 'finish') setMockNight({ finish: q.finish, actAt: null });
+    if (q.do === 'stop') setMockNight({ on: false, since: null, actAt: null });
+    if (q.do === 'seen') setMockNight({ doneAt: null });
+    if (q.do === 'restore' || q.do === 'forget') setMockNight({ closed: [], doneAt: null, stayed: [] });
+    if (q.do === 'start') {
+      const mine = mockPrograms.filter((x) => q.close.includes(x.id));
+      for (const x of mockPrograms) x.picked = mine.includes(x);
+      setMockNight({ closing: { done: 0, total: mine.length }, stayed: [], closed: [], freedMb: 0, freedGpuMb: 0 });
+      for (const [i, x] of mine.entries()) {
+        await delay(350);
+        const { closed, stayed, freedMb, freedGpuMb } = mockNight;
+        // В заглушке Word спрашивает о несохранённом документе
+        if (x.name === 'Microsoft Word') setMockNight({ stayed: [...stayed, x.name] });
+        else setMockNight({ closed: [...closed, { name: x.name, icon: x.icon }], freedMb: freedMb + x.mb, freedGpuMb: freedGpuMb + x.gpuMb });
+        setMockNight({ closing: { done: i + 1, total: mine.length } });
+      }
+      setMockNight({ on: true, finish: q.finish, since: Date.now(), closing: null, doneAt: null });
+    }
+    return { ...mockNight };
+  },
   async checkUpdate() {
     await delay(700);
-    return { current: '0.2.2', latest: '0.3.0', newer: true, page: 'https://github.com/AKDworks/Synapane/releases', git: false };
+    return { current: '0.3.2', latest: '1.0.0', newer: true, page: 'https://github.com/AKDworks/Synapane/releases', git: false };
   },
   async startUpdate() {
     mockUpdateAt = Date.now();
@@ -924,7 +1287,8 @@ export const mockApi: SynapaneApi = {
     return step ? { current: '0.2.2', state: 'working', step } : { current: '0.2.2', state: 'error', error: 'Это заглушка, обновлять нечего.' };
   },
 
-  keepAlive(onChange) {
+  keepAlive(onChange, _onSleep, onNight) {
+    tellNight = onNight;
     onChange(true);
     return () => {};
   },

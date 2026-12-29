@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SetupModel } from '../src/api/types.ts';
-import { ggufCaps, ggufContextLength } from './gguf.ts';
+import { ggufCaps, ggufContextLength, ggufSizes } from './gguf.ts';
 import { engineSuits } from './gpu.ts';
 import { prettyModelName } from './llama.ts';
 
@@ -129,10 +129,12 @@ export function modelsIn(dir: string): SetupModel[] {
         const p = path.join(dir, n);
         const maxContext = ggufContextLength(p);
         const lora = loraNear(p);
+        const tableMb = Math.round(ggufSizes(p)?.table ?? 0);
         return {
           path: p,
           name: prettyModelName(n),
           sizeMb: Math.round(modelBytes(p) / 1048576),
+          ...(tableMb ? { tableMb } : {}),
           ...(maxContext ? { maxContext } : {}),
           ...ggufCaps(p),
           vision,

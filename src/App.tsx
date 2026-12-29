@@ -5,6 +5,7 @@ import {
   usingMock,
   readChunks,
   DEFAULT_SETTINGS,
+  type ThemeId,
   withDefaults,
   type AttachedFile,
   type ChatSummary,
@@ -14,13 +15,14 @@ import {
   type ProjectSummary,
   type ReasoningLevel,
   type AppInfo,
+  type OwnCommand,
   type Settings,
   type StoredChat,
   type StoredMessage,
   type ToolResult,
   type ToolRun,
 } from './api';
-import { AGENT_TOOLS, CODE_TOOLS, DOC_TOOLS, IMAGE_TOOL, LOOP_REPEATS, MAX_AGENT_STEPS, MEMORY_TOOL, MAX_ERRORS_IN_ROW, WRITE_TOOLS, folderName, parseArgs, plural } from './agent';
+import { AGENT_TOOLS, BROKEN_CALL, CODE_TOOLS, DOC_TOOLS, DRAW, ERROR_MARK, IMAGE_TOOL, LOOP_REPEATS, MAX_AGENT_STEPS, MAX_NIGHT_STEPS, NIGHT_DENIED, NIGHT_GO, NIGHT_WAIT_MS, MEMORY_TOOL, MAX_ERRORS_IN_ROW, WEB_TOOLS, WEB_TOOL_NAMES, WRITE_TOOLS, brokenArgs, urlSeen, folderName, parseArgs, plural } from './agent';
 
 const DOC_TOOL_NAMES = new Set(DOC_TOOLS.map((t) => t.function.name));
 /** Просят документ? Тогда в обычный чат передаём модели инструменты документов (иначе не тратим на них память). */
@@ -32,11 +34,12 @@ import { askReason } from './permissions';
 import { askNotify, notify, setNotify } from './notify';
 import { AgentContext } from './components/ToolRuns';
 import { CompactMark, CompactingRow } from './components/Compact';
+import { readBackup } from './backup';
+import { TASKS, carriedNote, carriedTasks, clearsTasks, mergeTasks, movedLists, parseTasks, shownTasks, tasksIn, tasksOutput, unmarkedNote, wantsMore } from './tasks';
 import { AUTO_COMPACT_AT, activeCompact, compactRequest, summaryNote, visibleMessages } from './compact';
 import { Sidebar, type View } from './components/Sidebar';
 import { Message, type LiveInfo } from './components/Message';
 import { Composer } from './components/Composer';
-import { Starters } from './components/Starters';
 import { StartScreen } from './components/StartModal';
 import { Logo } from './components/Logo';
 import {
@@ -45,23 +48,32 @@ import {
   LoadingScreen,
   Lightbox,
   PromptModal,
-  Toast,
+  Toasts,
   Presence,
+  type Note,
+  CommandModal,
 } from './components/Overlays';
+import { COMMANDS, NEW_COMMAND } from './commands';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { NightModal } from './components/Night';
 import { InstallScreen } from './components/InstallScreen';
 import { SetupWizard } from './components/SetupWizard';
+import { CloudPage } from './components/CloudModels';
+import { SpendingPage } from './components/SpendingPage';
 import { ArtifactsPage, ModelsPage, SearchModal, type ModelsTab } from './components/Pages';
 import { ImagesPage, forgetImagesChat } from './components/Images';
 import { Tooltips } from './components/Tooltip';
 import { ArtifactContext, ArtifactView, SidePanel, SiteView, type OpenArtifactRef, type PaneTabInfo } from './components/Artifact';
 import { DocPreviewView, type DocView } from './components/DocPreview';
+import { AttachedFileView, type AttachedView } from './components/FileDoc';
+import { ChangesView, FileView, FilesView, HomeView } from './components/PanelViews';
 import { ChatActions, type ChatResult } from './components/Activity';
 import { justUpdated, useUpdate } from './update';
 import type { Artifact } from './artifacts';
 import { artifactKey, extractArtifacts, latestArtifact, lineageVersions, looksLikeRewrite, resolveArtifacts } from './artifacts';
-import { ARTIFACT_RULES, EDIT_PREFILL, NO_REWRITE_NOTE, agentRules, currentArtifactNote, identityNote, memoryNote } from './prompts';
-import type { ArtifactSummary } from './api';
+import { projectRulesNote, ARTIFACT_RULES, EDIT_PREFILL, NO_REWRITE_NOTE, agentRules, currentArtifactNote, identityNote, memoryNote, webNote } from './prompts';
+import { setFont } from './fonts';
+import { CLOUD_CONTEXT, inSpace, spaceOf, type ArtifactSummary, type ChatCompletionRequest, type CloudState, type NightRequest, type NightState, type Space } from './api';
 import {
   contextBreakdown,
   greeting,
@@ -115,23 +127,63 @@ function reasoningBudget(level: ReasoningLevel) {
 type PaneTabInput =
   | { kind: 'artifact'; ref: OpenArtifactRef }
   | { kind: 'site'; url: string; title: string }
-  | { kind: 'doc'; doc: DocView };
+  | { kind: 'doc'; doc: DocView }
+  /** Файл или папка, которые прикрепили к сообщению. */
+  | { kind: 'attached'; view: AttachedView }
+  /** Стартовый экран панели: что открыть. */
+  | { kind: 'home' }
+  | { kind: 'files'; folder: string }
+  | { kind: 'changes'; folder: string }
+  | { kind: 'file'; folder: string; path: string };
 type PaneTab = PaneTabInput & { id: string };
 
+/** Ответы агента, по которым ищем изменения; у старых чатов списка нет — берём те, что видны. */
+const chatTurns = (c: StoredChat | null): string[] => c?.turns ?? c?.messages.filter((m) => m.role === 'assistant').map((m) => m.id) ?? [];
+
 export default function App() {
-  const [status, setStatus] = useState<ModelStatus>({ state: 'loading' });
+  /** Модель на компьютере. Кто отвечает в открытом чате — status ниже. */
+  const [local, setLocal] = useState<ModelStatus>({ state: 'loading' });
+  /** Сервисы и модели по API; null — ещё не узнали. */
+  const [cloud, setCloud] = useState<CloudState | null>(null);
   // При запуске спрашиваем, с какой моделью работать (один раз за запуск окна, F5 не повторяет)
   const [startAsked, setStartAsked] = useState(() => sessionStorage.getItem('synapane.startAsked') === '1');
   const closeStart = () => {
     sessionStorage.setItem('synapane.startAsked', '1');
     setStartAsked(true);
   };
-  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  // Тему index.html уже поставил по сохранённой: начинаем с неё, иначе до прихода настроек мелькнёт обычная
+  const [settings, setSettings] = useState<Settings>(() => {
+    const theme = (document.documentElement.dataset.theme as ThemeId | undefined) ?? DEFAULT_SETTINGS.ui.theme;
+    return { ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, theme } };
+  });
+  const themeRef = useRef(settings.ui.theme);
+  themeRef.current = settings.ui.theme;
+  /** Настройки пришли: до этого неизвестно, какой режим показывать. */
+  const [loaded, setLoaded] = useState(false);
   const [prefill, setPrefill] = useState<{ text: string; n: number }>();
-  const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SETTINGS.ui.sidebarWidth);
+  const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SETTINGS.ui.sideWidth);
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<StoredChat | null>(null);
   const [view, setView] = useState<View>('chat');
+  /** Режим решает сам чат; пока чата нет — тот, что выбран в боковой панели. */
+  const space: Space = chat ? spaceOf(chat) : settings.ui.space;
+  const online = space === 'api';
+  /** Модель чата по API. Её убрали из меню — модель для новых чатов. */
+  const cloudModel = (id?: string) => cloud?.models.find((m) => m.id === id) ?? cloud?.models.find((m) => m.id === cloud.current);
+  const statusOf = (c: StoredChat | null): ModelStatus => {
+    if ((c ? spaceOf(c) : settings.ui.space) === 'local') return local;
+    const m = cloudModel(c?.model);
+    return {
+      state: 'ready',
+      model: m?.name ?? '',
+      contextSize: m?.contextSize ?? CLOUD_CONTEXT,
+      cloud: cloud?.connections.find((x) => x.service === m?.service)?.name ?? 'API',
+      ...(m?.tools === false ? { noTools: true } : {}),
+    };
+  };
+  const status = statusOf(chat);
+  /** Модели из разных сервисов: в меню под каждой видно, чей счёт тратится. */
+  const cloudVia = new Set(cloud?.models.map((m) => m.service)).size > 1 ? Object.fromEntries(cloud!.connections.map((c) => [c.service, c.name])) : undefined;
   /** Страница «Модели»: модели для чата или для голоса. */
   const [modelsTab, setModelsTab] = useState<ModelsTab>('chat');
   /** Чат рисования, который открыли из истории, и какой сейчас открыт на странице «Изображения». */
@@ -157,7 +209,7 @@ export default function App() {
   /** Рабочая папка для нового чата (у начатого чата — chat.folder). */
   const [draftFolder, setDraftFolder] = useState<string | null>(null);
   /** Память в новом, ещё не начатом чате; null — не трогали. */
-  const [draftMemory, setDraftMemory] = useState<boolean | null>(null);
+  const [draftMemory, setDraftMemory] = useState<{ on: boolean; cloud: boolean } | null>(null);
   /** Что модели помнят о пользователе. На экране не показываем, нужно для запроса и окна «Контекст». */
   const [facts, setFacts] = useState<string[]>([]);
   /**
@@ -183,17 +235,23 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile');
   const [searchOpen, setSearchOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
+  /** Окно своей команды; name пустое — новая. */
+  const [command, setCommand] = useState<OwnCommand | null>(null);
   /** Чаты, которые просят удалить: один или несколько выбранных. */
   const [confirmDelete, setConfirmDelete] = useState<string[] | null>(null);
   /** Настройки с включённым «Полным доступом» агента — ждут подтверждения. */
   const [pendingFull, setPendingFull] = useState<Settings | null>(null);
   /** Ответ агента, изменения файлов которого откатить (ждём подтверждения). */
   const [confirmUndo, setConfirmUndo] = useState<string | null>(null);
+  /** Вкладка «Изменения»: что вернуть (path: null — всё), ждём подтверждения. */
+  const [confirmRevert, setConfirmRevert] = useState<{ folder: string; path: string | null } | null>(null);
+  /** Растёт после отката из панели, чтобы вкладки обновились. */
+  const [reverts, setReverts] = useState(0);
   const [lightbox, setLightbox] = useState<{ src: string; model?: string } | null>(null);
   /** Модель чата грузится в видеокарту, пока ждём ответ (например, после рисования), — сколько процентов. */
   const [wakePct, setWakePct] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [notes, setNotes] = useState<Note[]>([]);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   /** «Пройти настройку заново» из настроек (первый раз настройку показывает сам статус 'setup'). */
   const [setupOpen, setSetupOpen] = useState(false);
@@ -220,11 +278,16 @@ export default function App() {
   /** Что было в правой панели до «скрыть» — «показать» вернёт это (в том же чате). */
   const lastPanel = useRef<{ chatId: string; tabs: PaneTab[]; active: string | null } | null>(null);
   const togglePanelRef = useRef<() => void>(() => {});
+  const openToolRef = useRef<(kind: 'changes' | 'files') => void>(() => {});
   const closeTimer = useRef<number>(undefined);
   /** Одно и то же второй вкладкой не открываем: артефакт — по цепочке версий, сайт — по адресу, документ — по файлу. */
   const tabKey = useCallback((t: PaneTabInput) => {
     if (t.kind === 'site') return 'site:' + t.url;
     if (t.kind === 'doc') return 'doc:' + t.doc.folder + '/' + t.doc.file;
+    if (t.kind === 'attached') return 'att:' + t.view.name + ':' + (t.view.folder ? t.view.files.length : (t.view.files[0].doc ?? t.view.files[0].text.length));
+    if (t.kind === 'home') return 'home';
+    if (t.kind === 'file') return 'file:' + t.folder + '/' + t.path.toLowerCase();
+    if (t.kind !== 'artifact') return t.kind + ':' + t.folder;
     const k = artifactKey(t.ref.messageId, t.ref.start);
     return 'art:' + (resolvedRef.current.get(k)?.lineage ?? k);
   }, []);
@@ -234,8 +297,11 @@ export default function App() {
       window.clearTimeout(closeTimer.current);
       setPanelClosing(false);
       const key = tabKey(t);
-      const ts = tabsRef.current;
-      const i = ts.findIndex((x) => tabKey(x) === key);
+      const all = tabsRef.current;
+      const opened = all.some((x) => tabKey(x) === key);
+      // Выбрали на стартовом экране — открываем на его месте; уже открыто в другой вкладке — экран убираем
+      const ts = opened && t.kind !== 'home' ? all.filter((x) => x.kind !== 'home') : all;
+      const i = ts.findIndex((x) => (opened ? tabKey(x) === key : x.kind === 'home'));
       const id = i >= 0 ? ts[i].id : 'tab' + ++tabSeq.current;
       const tab = { ...t, id } as PaneTab;
       setTabs(i >= 0 ? ts.map((x, n) => (n === i ? tab : x)) : [...ts, tab]);
@@ -243,6 +309,7 @@ export default function App() {
     },
     [tabKey, setTabs],
   );
+  const openAttached = useCallback((view: AttachedView) => openTab({ kind: 'attached', view }), [openTab]);
   /** null — закрыть все вкладки сразу (другой чат, новый чат). */
   const setOpenArtifact = useCallback(
     (ref: OpenArtifactRef | null) => {
@@ -263,7 +330,7 @@ export default function App() {
       setActiveTab(null);
       setPanelClosing(false);
       setPanelFull(false);
-    }, 220);
+    }, 120);
   }, [setTabs]);
   /** Закрыть вкладку; последняя — закрывает панель. */
   const closeTab = useCallback(
@@ -289,6 +356,8 @@ export default function App() {
    * несёт старую копию чата и не должно затереть название.
    */
   const titles = useRef(new Map<string, { title: string; source: 'auto' | 'user' }>());
+  /** Удалённые чаты: остановленный ответ не должен вернуть свой чат в список. */
+  const deleted = useRef(new Set<string>());
   const withTitle = (c: StoredChat): StoredChat => {
     const t = titles.current.get(c.id);
     return t ? { ...c, title: t.title, titleSource: t.source } : c;
@@ -296,11 +365,10 @@ export default function App() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   setNotify(settings.ui.notify);
-  const statusRef = useRef(status);
-  statusRef.current = status;
+  const localRef = useRef(local);
+  localRef.current = local;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
-  const toastTimer = useRef<number>(undefined);
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const pickFiles = useCallback(() => fileInput.current?.click(), []);
@@ -311,37 +379,72 @@ export default function App() {
     folderInput.current?.setAttribute('webkitdirectory', '');
   });
 
-  const showToast = useCallback((text: string, ms = 2800) => {
-    setToast(text);
-    window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), ms);
+  /** Уведомление справа вверху: свежее сверху, не больше трёх. Такое же ещё на экране — заменяет его. */
+  const showToast = useCallback((text: string, kind: Note['kind'] = 'info') => {
+    setNotes((a) => [{ id: uid(), text, kind }, ...a.filter((n) => n.text !== text)].slice(0, 3));
   }, []);
+  // ---------- Ночной режим ----------
+  const [night, setNight] = useState<NightState | null>(null);
+  const nightRef = useRef(night);
+  nightRef.current = night;
+  const [nightOpen, setNightOpen] = useState(false);
+  /** Компьютер скоро уснёт или работа закончена — окно показывается само. */
+  const nightCalls = !!(night?.actAt || night?.doneAt);
+  useEffect(() => {
+    if (nightCalls) setNightOpen(true);
+  }, [nightCalls]);
+  useEffect(() => {
+    if (night?.actAt) notify('Работа закончена', night.finish === 'sleep' ? 'Компьютер уснёт через минуту' : 'Компьютер выключится через минуту', 'night');
+  }, [night?.actAt]);
+  // Вкладку с такой пометкой браузер не усыпляет, даже если она долго не на виду
+  useEffect(() => {
+    if (!night?.on || !navigator.locks) return;
+    let release = () => {};
+    void navigator.locks.request('synapane-night', { mode: 'shared' }, () => new Promise<void>((r) => (release = r)));
+    return () => release();
+  }, [night?.on]);
+  const doNight = async (q: NightRequest) => {
+    try {
+      const s = await api.night(q);
+      setNight(s);
+      if (s.failed?.length) showToast(`Не открылись: ${s.failed.join(', ')}`, 'error');
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+      api.getNight().then(setNight, () => {});
+    }
+  };
+  const closeNote = useCallback((id: string) => setNotes((a) => a.filter((n) => n.id !== id)), []);
   /** Узнать статус модели заново (после перезапуска с другим размером памяти). */
   const pollStatus = useRef<() => void>(() => {});
   /** Модель перезапускается с новым файлом — показываем загрузку, как после мастера. */
   const modelSwitched = () => {
-    setStatus({ state: 'loading', progress: 0, message: 'Запускаю модель…' });
+    setLocal({ state: 'loading', progress: 0, message: 'Запускаю модель…' });
     pollStatus.current();
   };
 
   // Внешний вид из настроек: шрифт, размер текста, ширина чата
   useEffect(() => {
     const d = document.documentElement.dataset;
-    d.chatFont = settings.ui.chatFont;
+    setFont('ui', settings.ui.uiFont);
+    setFont('answer', settings.ui.chatFont);
     d.textSize = settings.ui.textSize;
     d.chatWidth = settings.ui.chatWidth;
-  }, [settings.ui.chatFont, settings.ui.textSize, settings.ui.chatWidth]);
+  }, [settings.ui.uiFont, settings.ui.chatFont, settings.ui.textSize, settings.ui.chatWidth]);
 
-  // Тема: Synapane, Dark или White
+  // Тема
   useEffect(() => {
     const t = settings.ui.theme;
     // Запомнить до следующего запуска: index.html поставит тему сразу, без вспышки тёмной
     localStorage.setItem('synapane.theme', t);
-    const d = document.documentElement.dataset;
-    if (d.theme === t) return;
+    const root = document.documentElement;
+    const d = root.dataset;
+    // Полоса заголовка окна — цвета темы. Нужна и при запуске, когда саму тему уже поставил index.html
+    const paintTitle = () => document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg-app').trim());
+    if (d.theme === t) return paintTitle();
+    // Плавная смена ставит тему не сразу: к этому времени могли выбрать уже другую
     const set = () => {
-      d.theme = t;
-      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', { light: '#faf9f5', black: '#0f0f0f', dark: '#262624' }[t]);
+      d.theme = themeRef.current;
+      paintTitle();
     };
     // Плавная смена: браузер растворяет старую картинку в новой
     const vt = (document as Document & { startViewTransition?: (cb: () => void) => unknown }).startViewTransition;
@@ -381,9 +484,9 @@ export default function App() {
         let pr = list.find((x) => x.folder?.toLowerCase() === c.folder!.toLowerCase());
         if (!pr) {
           const now = Date.now();
-          const full: Project = { id: uid(), name: folderName(c.folder!), description: '', folder: c.folder, instructions: '', files: [], createdAt: now, updatedAt: now };
+          const full: Project = { id: uid(), name: folderName(c.folder!), description: '', folder: c.folder, spaces: [spaceOf(c)], instructions: '', files: [], createdAt: now, updatedAt: now };
           await api.saveProject(full);
-          pr = { id: full.id, name: full.name, description: '', folder: full.folder, chatCount: 0, updatedAt: now };
+          pr = { id: full.id, name: full.name, description: '', folder: full.folder, spaces: full.spaces, chatCount: 0, updatedAt: now };
           list.push(pr);
         }
         const stored = await api.getChat(c.id);
@@ -399,14 +502,39 @@ export default function App() {
     ? (chat.folder ?? (activeProject?.id === chat.projectId ? (activeProject?.folder ?? null) : null))
     : draftFolder;
   useEffect(() => void api.setOpenFolder(currentFolder).catch(() => {}), [currentFolder]);
+  /** Правила проекта из AGENTS.md открытой папки: видны в окне «Контекст», модели уходят в каждом ответе. */
+  const [projectRules, setProjectRules] = useState('');
+  const rulesRoom = status.state === 'ready' ? status.contextSize : 8192;
+  const loadRules = useCallback(async (folder: string, contextSize: number) => {
+    const f = await api.readFile(folder, 'AGENTS.md').catch(() => null);
+    const text = f?.kind === 'text' ? f.text.trim() : '';
+    // Правила не должны съесть память маленькой модели: не больше седьмой части
+    const max = Math.min(12_000, Math.round(contextSize / 2));
+    return text && projectRulesNote(text.length > max ? text.slice(0, max) + '\n…(дальше в самом файле AGENTS.md)' : text);
+  }, []);
+  useEffect(() => {
+    let off = false;
+    setProjectRules('');
+    if (currentFolder) void loadRules(currentFolder, rulesRoom).then((t) => !off && setProjectRules(t));
+    return () => {
+      off = true;
+    };
+  }, [currentFolder, rulesRoom, loadRules]);
   // Память выключают у чата; новый чат проекта берёт это от последнего чата в нём
+  // Моделям по API память сама не уходит: её включают в чате отдельно
+  const remembers = (c: StoredChat) => (c.space === 'api' ? !!c.memoryCloud : !c.memoryOff);
+  /** Последний чат на компьютере в том же проекте: новый берёт у него память. */
+  const sameProject = (c: ChatSummary) => c.projectId === draftProjectId && c.kind !== 'images' && spaceOf(c) === 'local';
   const memoryOn = chat
-    ? !chat.memoryOff
-    : (draftMemory ?? !(draftProjectId && chats.find((c) => c.projectId === draftProjectId && c.kind !== 'images')?.memoryOff));
+    ? remembers(chat)
+    : draftMemory?.cloud === online
+      ? draftMemory.on
+      : !online && !(draftProjectId && chats.find(sameProject)?.memoryOff);
+  const memoryFlag = (on: boolean) => (online ? { memoryCloud: on || undefined } : { memoryOff: on ? undefined : true });
   const setMemoryOn = (on: boolean) => {
     showToast(on ? 'Память в этом чате включена' : 'Память в этом чате выключена');
-    if (!chat) return setDraftMemory(on);
-    const next: StoredChat = { ...chat, memoryOff: on ? undefined : true };
+    if (!chat) return setDraftMemory({ on, cloud: online });
+    const next: StoredChat = { ...chat, ...memoryFlag(on) };
     setChat(next);
     api.saveChat(next).then(refreshChats, () => {});
   };
@@ -421,9 +549,10 @@ export default function App() {
     setScaleAnswered(false);
     scalePicked.current = false;
   }, [scaleKey]);
-  const chatScale = chat ? chat.contextScale : draftProjectId ? chats.find((c) => c.projectId === draftProjectId && c.kind !== 'images')?.contextScale : undefined;
+  const chatScale = chat ? chat.contextScale : draftProjectId ? chats.find(sameProject)?.contextScale : undefined;
   /** Чат отвечает с этой памятью — запоминаем её, если раньше не знали или её только что выбрали. */
   const withScale = (c: StoredChat): StoredChat => {
+    if (c.space === 'api') return c;
     if (c.contextScale && !scalePicked.current) return c;
     scalePicked.current = false;
     return { ...c, contextScale: settingsRef.current.model.contextScale };
@@ -440,9 +569,9 @@ export default function App() {
       await api.clearMemory();
       setFacts([]);
       chatFacts.current = null;
-      showToast('Память очищена');
+      showToast('Память очищена', 'ok');
     } catch (e) {
-      showToast((e as Error).message, 5000);
+      showToast((e as Error).message, 'error');
     }
   };
   /**
@@ -464,25 +593,35 @@ export default function App() {
     },
     [chat, projects, refreshChats],
   );
+  /** Проект другого режима понадобился и в этом: папка одна, чаты у режимов свои. */
+  const showProjectIn = useCallback(async (id: string, s: Space) => {
+    const pr = await api.getProject(id);
+    if (!pr || inSpace(pr, s)) return;
+    await api.saveProject({ ...pr, spaces: [...(pr.spaces ?? ['local']), s] });
+    setProjects(await api.listProjects());
+  }, []);
   /** Проект этой папки: уже есть — его id, нет — создаём (название — имя папки). */
   const projectForFolder = useCallback(
     async (folder: string): Promise<string> => {
       const same = projects.find((x) => x.folder?.toLowerCase() === folder.toLowerCase());
-      if (same) return same.id;
+      if (same) {
+        await showProjectIn(same.id, space);
+        return same.id;
+      }
       const now = Date.now();
-      const pr: Project = { id: uid(), name: folderName(folder), description: '', folder, instructions: '', files: [], createdAt: now, updatedAt: now };
+      const pr: Project = { id: uid(), name: folderName(folder), description: '', folder, spaces: [space], instructions: '', files: [], createdAt: now, updatedAt: now };
       await api.saveProject(pr);
       setProjects(await api.listProjects());
       return pr.id;
     },
-    [projects],
+    [projects, space, showProjectIn],
   );
   const pickWorkFolder = async () => {
     try {
       const p = await api.pickFolder();
       if (p) setChatProject(await projectForFolder(p), p);
     } catch (e) {
-      showToast((e as Error).message);
+      showToast((e as Error).message, 'error');
     }
   };
   const createWorkFolder = async (name: string) => {
@@ -493,9 +632,9 @@ export default function App() {
       const id = await projectForFolder(p);
       if (target === 'project') newChatInProject(id, p);
       else setChatProject(id, p);
-      showToast(`Создана папка ${p}`);
+      showToast(`Создана папка ${p}`, 'ok');
     } catch (e) {
-      showToast((e as Error).message);
+      showToast((e as Error).message, 'error');
     }
   };
   useEffect(() => {
@@ -509,32 +648,34 @@ export default function App() {
 
   const updateSettings = useCallback((s: Settings) => {
     const was = settingsRef.current.model;
-    const st = statusRef.current;
-    const boosted = s.model.boost !== was.boost && !(st.state === 'ready' && st.asleep);
+    const st = localRef.current;
+    const asleep = st.state === 'ready' && !!st.asleep;
+    const boosted = s.model.boost !== was.boost && !asleep;
     const restart = s.model.contextScale !== was.contextScale || boosted;
     setSettings(s);
     api.saveSettings(s).then(
       () => {
         // Поменяли память модели или ускорение — помощник перезапускает модель, показываем загрузку
         if (!restart) return;
-        setStatus({ state: 'loading', progress: 0, message: 'Перезапускаю модель…' });
+        // В режиме «API» выгруженная модель так и остаётся выгруженной
+        if (!asleep || s.ui.space === 'local') setLocal({ state: 'loading', progress: 0, message: 'Перезапускаю модель…' });
         pollStatus.current();
       },
       () => {},
     );
   }, []);
   // Помощнику есть что сказать после перезапуска (например, «не хватило видеопамяти»)
-  const notice = status.state === 'ready' ? status.notice : undefined;
+  const notice = local.state === 'ready' ? local.notice : undefined;
   useEffect(() => {
     if (!notice) return;
-    showToast(notice, 9000);
+    showToast(notice);
     // Помощник мог сам вернуть обычный размер памяти — берём настройки заново
     api.getSettings().then((x) => setSettings(withDefaults(x)), () => {});
   }, [notice, showToast]);
 
   useEffect(() => {
     const v = justUpdated();
-    if (v) showToast(`Synapane обновлён до ${v}`, 5000);
+    if (v) showToast(`Synapane обновлён до ${v}`, 'ok');
   }, [showToast]);
 
   // ---------- Старт: статус модели, настройки, список чатов, связь с помощником ----------
@@ -545,7 +686,7 @@ export default function App() {
       window.clearTimeout(timer);
       const s = await api.getStatus();
       if (stop) return;
-      setStatus(s);
+      setLocal(s);
       if (s.state === 'loading') timer = window.setTimeout(poll, 300);
     };
     pollStatus.current = poll;
@@ -555,10 +696,13 @@ export default function App() {
         .then((s) => {
           const full = withDefaults(s);
           setSettings(full);
-          setSidebarWidth(full.ui.sidebarWidth);
+          setSidebarWidth(full.ui.sideWidth);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setLoaded(true));
+      api.getCloud().then(setCloud, () => setCloud((c) => c ?? { connections: [], models: [], current: null }));
       refreshChats();
+      api.getNight().then(setNight, () => {});
     };
     poll();
     loadData();
@@ -571,7 +715,7 @@ export default function App() {
         loadData();
       }
       was = ok;
-    }, poll);
+    }, poll, setNight);
     return () => {
       stop = true;
       window.clearTimeout(timer);
@@ -580,38 +724,39 @@ export default function App() {
   }, [refreshChats]);
 
   // ---------- Вложения: картинки, файлы, папки ----------
+  const contextSize = status.state === 'ready' ? status.contextSize : 0;
   const mergeRead = useCallback(
     (r: ReadResult) => {
       setAttachments((a) => ({ images: [...a.images, ...r.images], files: [...a.files, ...r.files] }));
       if (r.skipped.length) {
         const names = r.skipped.slice(0, 3).join(', ') + (r.skipped.length > 3 ? ` и ещё ${r.skipped.length - 3}` : '');
-        showToast(`Не прикреплено: ${names}`, 5000);
+        showToast(`Не прикреплено: ${names}`, 'error');
         return;
       }
       // Большой документ может не влезть в память модели — говорим сразу, а не когда модель упадёт
-      const size = status.state === 'ready' ? status.contextSize : 0;
-      const big = r.files.find((f) => size && f.text.length / 3.5 > size * 0.6);
+      const big = r.files.find((f) => contextSize && f.text.length / 3.5 > contextSize * 0.6);
       if (big) {
         const k = Math.round(big.text.length / 3.5 / 1000);
-        showToast(`«${big.name}» большой: около ${k} тыс. токенов из ${Math.round(size / 1000)} тыс., может не поместиться в память модели`, 7000);
+        showToast(`«${big.name}» большой: около ${k} тыс. токенов из ${Math.round(contextSize / 1000)} тыс., может не поместиться в контекст`);
       }
     },
-    [showToast, status],
+    [showToast, contextSize],
   );
   /** Открыта страница «Изображения»: картинки берёт она — для правки. */
   const imagesAttach = useRef<((f: File[]) => void) | null>(null);
   const addFiles = useCallback(
     async (files: File[]) => {
-      if (!imagesAttach.current) return mergeRead(await readFiles(files));
+      if (!imagesAttach.current) return mergeRead(await readFiles(files, api.keepDoc));
       const imgs = files.filter((f) => f.type.startsWith('image/'));
       if (imgs.length) imagesAttach.current(imgs);
+      if (imgs.length < files.length) showToast('Здесь можно прикрепить только картинки', 'error');
     },
-    [mergeRead],
+    [mergeRead, showToast],
   );
   const addFolder = useCallback(
     async (list: PathFile[]) => {
       if (!list.length) return;
-      const r = await readFolder(list);
+      const r = await readFolder(list, api.keepDoc);
       if (!r.files.length) showToast(`В папке «${r.folder}» нет подходящих текстовых файлов`);
       mergeRead(r);
     },
@@ -638,6 +783,8 @@ export default function App() {
       e.preventDefault();
       depth = 0;
       setDragging(false);
+      // Бросили на «Модели» или «Расходы» — файлы лягут в чат, показываем его
+      if (!imagesAttach.current) setView('chat');
       // Папки и файлы разбираем отдельно
       const items = [...e.dataTransfer.items];
       const entries = items.map((i) => i.webkitGetAsEntry?.()).filter((x): x is FileSystemEntry => !!x);
@@ -678,37 +825,78 @@ export default function App() {
     const dist = updateStick(el, lastScrollTop, stickRef);
     setAtBottom(dist < 80);
   };
+  // Открыли блок, пока чат держится внизу: он остаётся под рукой, а не улетает вверх с каждым новым словом
+  const onExpand = (e: React.MouseEvent) => {
+    if (!(e.target as Element).closest('[aria-expanded]')) return;
+    stickRef.current = false;
+    // Закрыли обратно и конец чата снова виден — держимся его, как раньше
+    requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (el && el.scrollHeight - el.scrollTop - el.clientHeight <= 4) stickRef.current = true;
+    });
+  };
+  // Экран загрузки модели закрывает чат целиком: после него тоже встаём вниз
+  const covered = status.state !== 'ready';
   useLayoutEffect(() => {
     stickRef.current = true;
     setAtBottom(true);
     scrollToBottom();
-  }, [chat?.id, view]);
+  }, [chat?.id, view, covered]);
   useLayoutEffect(() => {
     if (stickRef.current) scrollToBottom();
   }, [chat]);
+  // Открыли панель или сузили окно: текст стал выше, конец ответа не должен уйти под поле ввода
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => stickRef.current && scrollToBottom());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [chat?.id, view, covered]);
 
   // Ждём ответ, а модель чата выгружена (после рисования) — помощник грузит её; показываем ход в самом ответе,
   // а не экраном загрузки на всё окно. Статус спрашиваем сами, общий статус окна не трогаем.
   const streamingId = live?.streaming ? live.id : null;
   useEffect(() => {
-    if (!streamingId) return setWakePct(null);
+    if (!streamingId || online) return setWakePct(null);
     let stopped = false;
     const t = window.setInterval(async () => {
       const s = await api.getStatus().catch(() => null);
       if (stopped) return;
       setWakePct(s?.state === 'loading' ? Math.round((s.progress ?? 0) * 100) : null);
       // Модель проснулась сама (агент продолжил работу) — окно больше не считает её выгруженной
-      if (s?.state === 'ready' && !s.asleep) setStatus((old) => (old.state === 'ready' && old.asleep ? s : old));
+      if (s?.state === 'ready' && !s.asleep) setLocal((old) => (old.state === 'ready' && old.asleep ? s : old));
     }, 800);
     return () => {
       stopped = true;
       window.clearInterval(t);
       setWakePct(null);
     };
-  }, [streamingId]);
+  }, [streamingId, online]);
 
   // ---------- Отправка и стриминг ----------
   const stop = useCallback(() => abortRef.current?.abort(), []);
+  /** Ответ, который сейчас показываем: ушли из чата — он дописывается в свой чат и окно больше не трогает. */
+  const run = useRef<object | null>(null);
+  /** Растёт с каждым переходом: чат, который открывали раньше, но загрузился позже, уже не нужен. */
+  const opening = useRef(0);
+  const leaveChat = useCallback(() => {
+    opening.current++;
+    run.current = null;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    queueRef.current = [];
+    setQueued([]);
+    setLive(null);
+    setCompacting(null);
+  }, []);
+  /** Куда уходит разговор, решает сам чат: в интернет — только чат по API и только своей модели. */
+  const ask = (c: StoredChat, req: ChatCompletionRequest, signal: AbortSignal, answer = false) => {
+    if (c.space !== 'api') return api.chatCompletions(req, signal, { answer });
+    const m = cloudModel(c.model);
+    if (!m) throw new Error('Сначала включите модель на странице «Модели».');
+    return api.chatCompletions(req, signal, { cloud: m.id });
+  };
 
   /**
    * Сжать разговор: модель кратко пересказывает всё, что видит сейчас, и дальше получает пересказ
@@ -728,7 +916,8 @@ export default function App() {
     try {
       // Сколько текста влезет в память модели с запасом на сам пересказ (~3 символа на токен)
       const maxChars = Math.max(4000, Math.round((status.contextSize - 2500) * 3));
-      const stream = await api.chatCompletions(
+      const stream = await ask(
+        c,
         {
           messages: compactRequest(toSummarize, prev, maxChars),
           stream: true,
@@ -753,11 +942,13 @@ export default function App() {
       return next;
     } catch (e) {
       if (ctrl.signal.aborted) return 'stopped';
-      showToast('Не удалось сжать контекст: ' + (e as Error).message);
+      showToast('Не удалось сжать контекст: ' + (e as Error).message, 'error');
       return null;
     } finally {
-      setCompacting(null);
-      if (abortRef.current === ctrl) abortRef.current = null;
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+        setCompacting(null);
+      }
     }
   };
 
@@ -771,23 +962,30 @@ export default function App() {
   const unloadModel = useCallback(async () => {
     try {
       await api.unloadModel();
-      setStatus((s) => (s.state === 'ready' ? { ...s, asleep: true } : s));
+      setLocal((s) => (s.state === 'ready' ? { ...s, asleep: true } : s));
     } catch (e) {
-      showToast((e as Error).message, 5000);
+      showToast((e as Error).message, 'error');
     }
   }, [showToast]);
   // Загрузить выгруженную модель снова — показываем экран загрузки, пока она не готова
   const wakeModel = useCallback(async () => {
     await api.wakeModel().catch(() => {});
-    setStatus({ state: 'loading', progress: 0, message: 'Загружаю модель в видеокарту…' });
+    setLocal({ state: 'loading', progress: 0, message: 'Загружаю модель в видеокарту…' });
     pollStatus.current();
   }, []);
 
   /** Модель умеет сама записывать в память (вызывать инструменты). */
   const canRemember = status.state === 'ready' && !status.noTools;
   const memoryText = memoryOn ? (facts.length ? memoryNote(facts) : '') + (canRemember ? JSON.stringify(MEMORY_TOOL) : '') : '';
+  /** Правила и инструменты интернета: тоже занимают контекст. */
+  const webNow = settings.chat[online ? 'webApi' : 'web'];
+  const webText = webNow && canRemember ? webNote() + JSON.stringify(WEB_TOOLS) : '';
 
   const send = async (text: string) => {
+    if (online && !cloudModel(chat?.model)) {
+      setPrefill({ text, n: Date.now() });
+      return showToast('Сначала выберите модель');
+    }
     askNotify();
     // Модель выгружена — сначала загружаем её; сообщение уйдёт, как только она будет готова
     if (status.state === 'ready' && status.asleep) void wakeModel();
@@ -807,7 +1005,8 @@ export default function App() {
       title: makeTitle(text, fallback),
       projectId: draftProjectId ?? undefined,
       folder: draftFolder ?? undefined,
-      memoryOff: memoryOn ? undefined : true,
+      ...(online ? { space: 'api' as const } : {}),
+      ...memoryFlag(memoryOn),
       createdAt: now,
       updatedAt: now,
       messages: [],
@@ -818,7 +1017,8 @@ export default function App() {
     if (settingsRef.current.chat.autoCompact && status.state === 'ready') {
       const compact = activeCompact(base);
       const parts = contextBreakdown({
-        rules: base.folder ? agentRules(folderName(base.folder)) + JSON.stringify(CODE_TOOLS) : ARTIFACT_RULES,
+        rules: (base.folder ? agentRules(folderName(base.folder)) + JSON.stringify(CODE_TOOLS) : ARTIFACT_RULES) + webText,
+        project: base.folder ? projectRules : '',
         profile: settings.profile.instructions,
         memory: memoryText,
         summary: compact?.summary,
@@ -830,7 +1030,7 @@ export default function App() {
         const done = await compactChat(base, userMsg);
         if (done === 'stopped') {
           // Нажали «стоп» во время сжатия — сообщение не отправляем, возвращаем его в чат как было
-          setChat(base.messages.length ? base : null);
+          setChat((prev) => (prev?.id !== base.id ? prev : base.messages.length ? base : null));
           return;
         }
         if (done) ready = done;
@@ -848,6 +1048,22 @@ export default function App() {
     // Старый ответ не пропадает: он становится одним из вариантов
     const versions = allVersions(last);
     await generate({ ...chat, updatedAt: Date.now(), messages: msgs.slice(0, -1) }, { versions, versionIdx: versions.length });
+  };
+
+  /** «Продолжить» под прерванным ответом: работа идёт дальше в том же ответе, сделанное остаётся. */
+  const resume = async () => {
+    if (!chat || live) return;
+    const last = chat.messages[chat.messages.length - 1];
+    if (last?.role !== 'assistant') return;
+    if (online && !cloudModel(chat.model)) return showToast('Сначала выберите модель');
+    // Контекст заполнен: сжать можно только законченный ответ, поэтому продолжаем новым
+    if (last.cut === 'full') return send('Продолжай');
+    askNotify();
+    if (status.state === 'ready' && status.asleep) void wakeModel();
+    await generate(
+      { ...chat, updatedAt: Date.now(), messages: chat.messages.slice(0, -1) },
+      { ...last, stopped: undefined, cut: undefined, reasoning: undefined, reasoningMs: undefined, resumed: true },
+    );
   };
 
   /** Стрелки ‹ 1 / 2 ›: показать другой вариант ответа. */
@@ -874,11 +1090,30 @@ export default function App() {
           : r.restored.length
             ? `Вернул как было: ${plural(r.restored.length, 'изменение', 'изменения', 'изменений')}`
             : 'Откатывать нечего — изменений не нашлось',
-        5000,
+        r.failed.length ? 'error' : r.restored.length ? 'ok' : 'info',
       );
     } catch (e) {
-      showToast((e as Error).message, 5000);
+      showToast((e as Error).message, 'error');
     }
+  };
+
+  /** Вкладка «Изменения»: вернуть файл или все файлы, какими были до работы агента в этом чате. */
+  const revertFiles = async (folder: string, path: string | null) => {
+    setConfirmRevert(null);
+    try {
+      const r = await api.revertChanges(folder, chatTurns(chat), path ?? undefined);
+      showToast(
+        r.failed.length
+          ? `Не получилось вернуть: ${r.failed.join(', ')}`
+          : path
+            ? `Вернул как было: ${path}`
+            : `Вернул как было: ${plural(r.restored.length, 'файл', 'файла', 'файлов')}`,
+        r.failed.length ? 'error' : 'ok',
+      );
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    }
+    setReverts((n) => n + 1);
   };
 
   /** Включить «Полный доступ» агенту — только после «Да, включить». Остальное — сразу. */
@@ -943,21 +1178,42 @@ export default function App() {
    * мы их выполняем и отдаём результат, пока модель не ответит текстом (или не нажали «стоп»).
    */
   const generate = async (from: StoredChat, base: Partial<StoredMessage> = {}) => {
+    const me = {};
+    run.current = me;
+    const mine = () => run.current === me;
     let working = withScale(from);
-    let asst: StoredMessage = { ...base, id: uid(), role: 'assistant', content: '', createdAt: Date.now() };
-    const startedAt = performance.now();
+    if (working.space === 'api') working = { ...working, model: cloudModel(working.model)?.id ?? working.model };
+    let asst: StoredMessage = { ...base, id: base.id ?? uid(), role: 'assistant', content: '', createdAt: base.createdAt ?? Date.now() };
+    // Помним все ответы агента: заменённый или удалённый ответ тоже мог поменять файлы
+    if (working.folder) working = { ...working, turns: [...new Set([...chatTurns(working), asst.id])] };
+    const lastText = [...working.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    if (working.folder && !asst.tasks && !tasksIn(asst.steps ?? []).length) {
+      const tasks = carriedTasks(working.messages);
+      if (tasks.length) asst = { ...asst, tasks, resumed: asst.resumed || wantsMore(lastText) || undefined };
+    }
+    // Продолжаем прерванный ответ — его время, токены и цена складываются с новыми
+    const startedAt = performance.now() - (base.stats?.durationMs ?? 0);
     let autoOpened = false;
     let failed = false;
+    /** Ответ уже готов, спрашиваем модель только про неотмеченные задачи. */
+    let held = false;
+    /** Остановились не потому, что закончили: нужно «продолжай». */
+    let unfinished = false;
     const folder = working.folder;
 
-    const show = (m: StoredMessage) =>
-      setChat((prev) => (prev && prev.id !== working.id ? prev : { ...working, messages: [...working.messages, m] }));
+    /** Показать чат, если он открыт. Окно пустое — значит, это новый чат или из этого уже ушли. */
+    const put = (c: StoredChat) => setChat((prev) => (prev ? prev.id === c.id : mine()) ? withTitle(c) : prev);
+    /** Чат с ответом, какой он сейчас. */
+    const now = (): StoredChat => withTitle({ ...working, updatedAt: Date.now(), messages: [...working.messages, asst] });
+    let named = false;
+    const show = (m: StoredMessage) => put({ ...working, messages: [...working.messages, m] });
+    const setMyLive: typeof setLive = (l) => mine() && setLive(l);
 
     stickRef.current = true;
     show(asst);
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    setLive({ id: asst.id, streaming: true, thinking: false });
+    setMyLive({ id: asst.id, since: startedAt, streaming: true, thinking: false });
 
     // Новые картинки отдаём помощнику один раз, дальше чат носит только ссылки на них
     if (working.messages.some((m) => m.images?.some((x) => x.startsWith('data:')))) {
@@ -969,11 +1225,36 @@ export default function App() {
     api.saveChat(working).then(refreshChats, () => {});
 
     let tokens = 0;
-    let predicted = 0;
+    let predicted = base.stats?.tokens ?? 0;
+    /** Сколько стоили все шаги ответа (модель по API). */
+    let cost = base.stats?.cost ?? 0;
     let firstTokenAt = 0;
     let reasoningStart = 0;
     let timings: { predicted_n: number; predicted_per_second: number; prompt_n: number; cache_n?: number } | undefined;
 
+    /** Скорость, время и цена к этой минуте. */
+    const statsNow = (): StoredMessage['stats'] => {
+      const model = status.state === 'ready' ? status.model : undefined;
+      const spent = { durationMs: performance.now() - startedAt, ...(cost ? { cost } : {}) };
+      if (timings)
+        return {
+          model,
+          tokens: predicted || timings.predicted_n,
+          tokensPerSecond: timings.predicted_per_second,
+          promptTokens: (timings.cache_n ?? 0) + timings.prompt_n,
+          ...spent,
+        };
+      const elapsed = firstTokenAt ? (performance.now() - firstTokenAt) / 1000 : 0;
+      return tokens > 1 && elapsed > 0 ? { model, tokens, tokensPerSecond: (tokens - 1) / elapsed, ...spent } : undefined;
+    };
+
+    /** Список задач: выполнять нечего, карточка в чате берёт его из самого вызова. */
+    const showTasks = (args: string): ToolResult => {
+      const list = parseTasks(args);
+      const before = tasksIn(asst.steps ?? [], asst.tasks);
+      if (!list.length && before.length && clearsTasks(args)) return { ok: true, output: 'Список убран.' };
+      return list.length ? { ok: true, output: tasksOutput(mergeTasks(before, list)) } : { ok: false, output: 'Список пустой. Нужно tasks: [{"text": "…", "status": "todo"}].' };
+    };
     /** Поменять один вызов инструмента в последнем шаге. */
     const patchCall = (id: string, patch: Partial<ToolRun>) => {
       const steps = [...(asst.steps ?? [])];
@@ -982,20 +1263,28 @@ export default function App() {
       asst = { ...asst, steps };
       show(asst);
     };
-    /** Ждём «Записать» / «Не записывать»; «стоп» — тоже ответ. */
+    /** Ждём «Записать» / «Не записывать»; «стоп» — тоже ответ. 'night' — ночью никто не ответил. */
     const askUser = (id: string) =>
-      new Promise<boolean | null>((resolve) => {
+      new Promise<boolean | 'night' | null>((resolve) => {
         if (ctrl.signal.aborted) return resolve(null);
         const onAbort = () => {
           decisions.current.delete(id);
+          window.clearInterval(night);
           resolve(null);
         };
         ctrl.signal.addEventListener('abort', onAbort, { once: true });
-        decisions.current.set(id, (ok) => {
+        const answer = (ok: boolean | 'night') => {
           decisions.current.delete(id);
           ctrl.signal.removeEventListener('abort', onAbort);
+          window.clearInterval(night);
           resolve(ok);
-        });
+        };
+        decisions.current.set(id, answer);
+        const asked = Date.now();
+        const night = window.setInterval(() => {
+          const n = nightRef.current;
+          if (n?.on && Date.now() - Math.max(asked, n.since ?? 0) > NIGHT_WAIT_MS) answer('night');
+        }, 5000);
       });
 
     try {
@@ -1004,12 +1293,15 @@ export default function App() {
       // только если пересказанное сообщение раньше нового (правка своего сообщения его отменяет).
       // После сжатия разговор и так читается заново — берём свежую память
       const factsKey = `${working.id}|${working.compact?.createdAt ?? 0}`;
-      if (!working.memoryOff && chatFacts.current?.key !== factsKey) {
+      if (remembers(working) && chatFacts.current?.key !== factsKey) {
         const fresh = await api.getMemory().catch(() => []);
         chatFacts.current = { key: factsKey, facts: fresh };
         setFacts(fresh);
       }
-      const known = working.memoryOff ? [] : (chatFacts.current?.facts ?? []);
+      const known = remembers(working) ? (chatFacts.current?.facts ?? []) : [];
+      const webOn = settingsRef.current.chat[spaceOf(working) === 'api' ? 'webApi' : 'web'] && canRemember;
+      const rules = folder ? await loadRules(folder, status.state === 'ready' ? status.contextSize : 8192) : '';
+      if (folder && mine()) setProjectRules(rules);
       let modelMessages: StoredMessage[] = [];
       let system: { role: 'system'; content: string }[] = [];
       /** Системное сообщение и видимая часть разговора — заново после сжатия посреди ответа. */
@@ -1022,8 +1314,11 @@ export default function App() {
         const latestMsgId = latest ? [...artifacts].find(([, a]) => a === latest)?.[0].split(':')[0] : undefined;
         const artifactHidden = !!compact && !!latest && !visibleMessages(working.messages, compact).some((m) => m.id === latestMsgId);
         const systemParts = [
-          status.state === 'ready' && identityNote(status.model),
+          // Имя остаётся на компьютере: моделям по API его не отправляем
+          status.state === 'ready' && identityNote(status.model, status.cloud, status.cloud ? undefined : settings.profile.name.trim()),
           folder ? agentRules(folderName(folder)) : ARTIFACT_RULES,
+          rules,
+          webOn && webNote(),
           settings.profile.instructions.trim() && `Пожелания пользователя:\n${settings.profile.instructions.trim()}`,
           known.length > 0 && memoryNote(known),
           compact && summaryNote(compact.summary),
@@ -1033,19 +1328,19 @@ export default function App() {
         system = systemParts.length ? [{ role: 'system' as const, content: systemParts.join('\n\n') }] : [];
       };
       prepare();
-      const lastUser = [...working.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const lastUser = lastText;
       // Документы (их описания длинные) даём модели, только когда о них речь — и в обычном чате, и в папке
       const docsWanted = WANTS_DOC.test(lastUser) || working.messages.some((m) => m.steps?.some((st) => st.calls.some((c) => DOC_TOOL_NAMES.has(c.name))));
       // Картинки: модель для них скачана и о картинке речь (или в этом чате уже рисовали — уточняют)
       const imagesWanted =
         !!settingsRef.current.images.model &&
-        (WANTS_IMAGE.test(lastUser) || working.messages.some((m) => m.steps?.some((st) => st.calls.some((c) => c.name === IMAGE_TOOL.function.name))));
+        (WANTS_IMAGE.test(lastUser) || working.messages.some((m) => m.steps?.some((st) => st.calls.some((c) => c.name === DRAW))));
       const baseTools = folder ? (docsWanted ? AGENT_TOOLS : CODE_TOOLS) : docsWanted ? DOC_TOOLS : [];
-      const tools = [...baseTools, ...(imagesWanted ? [IMAGE_TOOL] : []), ...(!working.memoryOff && canRemember ? [MEMORY_TOOL] : [])];
+      const tools = [...baseTools, ...(webOn ? WEB_TOOLS : []), ...(imagesWanted ? [IMAGE_TOOL] : []), ...(remembers(working) && canRemember ? [MEMORY_TOOL] : [])];
       /** Папка для документов обычного чата — узнаём у помощника при первом документе. */
       let docsDir: string | undefined;
       /** Сколько токенов занял прошлый запрос с ответом (точно, от llama-server). */
-      let lastUsed = 0;
+      let lastUsed = base.stats?.promptTokens ?? 0;
       /**
        * Память почти кончилась посреди ответа — сжимаем по ступеням:
        * 1 — тексты старых шагов этого ответа прячем (последние 2 шага целиком, модель перечитает файлы);
@@ -1057,20 +1352,31 @@ export default function App() {
       // Защита от зацикливания: одинаковые действия без изменений файлов между ними и ошибки подряд
       let changes = 0;
       const repeats = new Map<string, number>();
+      /** Сколько было настоящих действий: одинаковый список после новой работы — не зацикливание. */
+      let acts = 0;
       let errorsInRow = 0;
       let stuck = '';
+      let maxSteps = MAX_AGENT_STEPS;
       /*
        * Защита от переписывания: в чате уже есть артефакт, а модель начала писать его заново целиком.
        * Останавливаем её на первых строках и просим только правку (начало блока edit уже вписано).
        */
       const guarded = folder ? null : latestArtifact(resolveArtifacts(working.messages));
-      let guardDone = !guarded || REWRITE_WANTED.test(lastUser);
+      // Начало ответа за модель по API не напишешь: многие такое не принимают
+      let guardDone = working.space === 'api' || !guarded || REWRITE_WANTED.test(lastUser);
       let rewriteAt = -1;
       let forceEdit = false;
+      /** Что модель написала на вопрос про неотмеченные задачи. */
+      let said = '';
+      /** Модель уже присылала пустой ответ: второй раз не просим. */
+      let blank = false;
+      let blankAt = -1;
+      /** Сколько задач было отмечено в прошлый раз: спрашиваем снова, только если дело движется. */
+      let marked = -1;
 
       for (let step = 0; ; step++) {
         // Долгая работа агента: между шагами память может кончиться — сжимаем, не дожидаясь нового сообщения
-        if (step > 0 && settingsRef.current.chat.autoCompact && status.state === 'ready' && lastUsed) {
+        if (!held && settingsRef.current.chat.autoCompact && status.state === 'ready' && lastUsed) {
           const fresh = (asst.steps?.at(-1)?.calls ?? []).reduce((n, c) => n + (c.output?.length ?? 0), 0) / 3;
           if (lastUsed + fresh > status.contextSize * AUTO_COMPACT_AT) {
             if (!tight) tight = 1;
@@ -1078,8 +1384,9 @@ export default function App() {
               // Уже прятали старые шаги, а места всё равно мало — пересказываем разговор до этого ответа
               retold = true;
               const r = await compactChat(working);
-              abortRef.current = ctrl;
-              if (r === 'stopped') throw new DOMException('Остановлено', 'AbortError');
+              if (mine()) abortRef.current = ctrl;
+              else ctrl.abort();
+              if (r === 'stopped' || ctrl.signal.aborted) throw new DOMException('Остановлено', 'AbortError');
               if (r) {
                 working = r;
                 prepare();
@@ -1088,23 +1395,37 @@ export default function App() {
             } else if (tight < 2) tight = 2;
             else {
               // Сжимать больше нечего: останавливаемся, а «продолжай» начнёт новый ответ — его уже можно будет пересказать
-              asst = { ...asst, content: '*Память модели заполнилась посреди работы. Напишите «продолжай» — разговор сожмётся, и я продолжу.*' };
+              unfinished = true;
+              asst = { ...asst, cut: 'full', content: '*Контекст заполнился посреди работы. Напишите «продолжай» — разговор сожмётся, и я продолжу.*' };
               break;
             }
           }
         }
         // Сам ответ (с уже сделанными шагами) тоже уходит модели — она видит результаты инструментов
-        const history = asst.steps?.length ? [...modelMessages, asst] : modelMessages;
+        const mineNow = asst.steps?.length || held ? [asst] : [];
+        const past = toApiMessages(modelMessages);
+        // Список из прошлого ответа: модель узнаёт о нём вместе с новым сообщением
+        const lastMsg = past.at(-1);
+        if (asst.tasks?.length && lastMsg?.role === 'user') {
+          const { content } = lastMsg;
+          const note = carriedNote(asst.tasks);
+          past[past.length - 1] = { ...lastMsg, content: typeof content === 'string' ? content + note : [...content, { type: 'text', text: note }] };
+        }
         // Своя отмена у каждого запроса: защита от переписывания обрывает только его, а не весь ответ
         const roundCtrl = new AbortController();
         const relay = () => roundCtrl.abort();
         ctrl.signal.addEventListener('abort', relay, { once: true });
         const sys = forceEdit && system.length ? [{ role: 'system' as const, content: system[0].content + '\n\n' + NO_REWRITE_NOTE }] : system;
-        const stream = await api.chatCompletions(
+        const stream = await ask(
+          working,
           {
             messages: [
               ...sys,
-              ...toApiMessages(history, asst.id, tight === 2 ? 1 : tight ? 2 : undefined, tight === 2),
+              ...past,
+              ...toApiMessages(mineNow, asst.id, tight === 2 ? 1 : tight ? 2 : undefined, tight === 2),
+              ...(held ? [{ role: 'user' as const, content: unmarkedNote(shownTasks(asst)) }] : []),
+              // После сообщения человека второе подряд нельзя, там просто повторяем запрос
+              ...(blank && blankAt === step && asst.steps?.length ? [{ role: 'user' as const, content: '(От Synapane: ответ пришёл пустым. Есть что делать дальше — делай, закончил — напиши об этом коротко.)' }] : []),
               // Начало ответа уже написано за модель — она только дописывает замены
               ...(forceEdit ? [{ role: 'assistant' as const, content: asst.content }] : []),
             ],
@@ -1119,6 +1440,7 @@ export default function App() {
             ...(settings.chat.maxTokens ? { max_tokens: settings.chat.maxTokens } : {}),
           },
           roundCtrl.signal,
+          step === 0 && !forceEdit,
         );
         /** Вызовы инструментов приходят кусочками — собираем по номеру. */
         const calls: ToolRun[] = [];
@@ -1131,8 +1453,10 @@ export default function App() {
           paintedAt = performance.now();
           const elapsed = (paintedAt - firstTokenAt) / 1000;
           show(asst);
-          setLive({
+          setMyLive({
             id: asst.id,
+            // Одни слова — время размышлений, с действиями — время всей работы
+            since: asst.steps?.length || asst.draftCalls ? startedAt : reasoningStart || startedAt,
             streaming: true,
             thinking: !!asst.reasoning && !asst.content && !asst.draftCalls,
             liveTps: tokens > 3 && elapsed > 0 ? (tokens - 1) / elapsed : undefined,
@@ -1140,14 +1464,22 @@ export default function App() {
         };
         try {
           for await (const c of readChunks(stream)) {
+            // Название просим вместе с первым словом: ответ оно не задерживает, а чат сразу в списке под своим именем
+            if (!named) {
+              named = true;
+              void nameChat(now);
+            }
             const d = c.choices[0]?.delta;
             const t = performance.now();
-            if (d?.reasoning_content) {
+            if (held) {
+              said += d?.content ?? '';
+              if (d?.content || d?.reasoning_content) tokens++;
+            } else if (d?.reasoning_content) {
               if (!reasoningStart) reasoningStart = t;
               asst = { ...asst, reasoning: (asst.reasoning ?? '') + d.reasoning_content };
               tokens++;
             }
-            if (d?.content) {
+            if (d?.content && !held) {
               if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: t - reasoningStart };
               asst = { ...asst, content: asst.content + d.content };
               if (!guardDone && !asst.steps?.length) {
@@ -1162,7 +1494,7 @@ export default function App() {
               // Модель начала писать артефакт — сразу открываем панель
               if (!autoOpened && !folder) {
                 const first = extractArtifacts(asst.content)[0];
-                if (first) {
+                if (first && mine()) {
                   autoOpened = true;
                   setOpenArtifact({ messageId: asst.id, start: first.start });
                 }
@@ -1182,6 +1514,7 @@ export default function App() {
               tokens++;
             }
             if (tokens === 1 && !firstTokenAt) firstTokenAt = t;
+            if (c.cost) cost += c.cost;
             if (c.timings) {
               timings = c.timings;
               roundPredicted = c.timings.predicted_n;
@@ -1207,7 +1540,43 @@ export default function App() {
         const made = calls
           .filter(Boolean)
           .map((c, i): ToolRun => ({ ...c, id: c.id || `call_${asst.id}_${step}_${i}`, status: 'queued' }));
-        if (!made.length) break;
+        if (!made.length) {
+          if (held) break;
+          if (!asst.content.trim() && !blank && !forceEdit && step + 1 < maxSteps) {
+            blank = true;
+            blankAt = step + 1;
+            asst = { ...asst, content: '', reasoning: undefined, reasoningMs: undefined };
+            reasoningStart = 0;
+            continue;
+          }
+          if (!asst.content.trim() && !asst.steps?.length) asst = { ...asst, content: asst.reasoning ? '*Модель подумала, но ничего не ответила. Повторите вопрос или задайте его иначе.*' : '*Модель ничего не ответила. Повторите вопрос или задайте его иначе.*' };
+          // Ответ готов, а задачи не отмечены: модель забыла или бросила на полпути. Спрашиваем один раз,
+          // ещё раз — если с прошлого раза дело сдвинулось. Вопрос человеку — ждём его, а не торопим модель
+          const list = shownTasks(asst);
+          const done = list.filter((t) => t.status === 'done').length;
+          const room = status.state !== 'ready' || !lastUsed || lastUsed < status.contextSize * AUTO_COMPACT_AT;
+          const waits = /[?？][\s*_)»"]*$/.test(asst.content) || asst.steps?.at(-1)?.calls.some((c) => c.status === 'denied');
+          if (!folder || (mine() && queueRef.current.length) || done === list.length || done <= marked || waits || !room || !asst.content.trim() || step + 1 >= maxSteps) break;
+          marked = done;
+          held = true;
+          said = '';
+          if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: performance.now() - reasoningStart };
+          // Последние слова могли ещё не дойти до экрана, а отметки модель может писать долго
+          show(asst);
+          continue;
+        }
+        if (held) {
+          const after = made.filter((c) => c.name === TASKS).reduce((l, c) => (clearsTasks(c.arguments) ? [] : mergeTasks(l, parseTasks(c.arguments))), shownTasks(asst));
+          if (made.every((c) => c.name === TASKS) && after.every((t) => t.status === 'done')) {
+            // Только отметки: они встают перед готовым ответом, заново его писать незачем
+            asst = { ...asst, draftCalls: undefined, steps: [...(asst.steps ?? []), { content: '', calls: made.map((c) => ({ ...c, status: 'done', output: 'Список показан.' })) }] };
+            show(asst);
+            break;
+          }
+          // Нашлась работа: написанное остаётся в ходе ответа, дальше как обычно
+          held = false;
+          if (said.trim()) asst = { ...asst, content: asst.content + '\n\n' + said.trim() };
+        }
 
         // Текст и размышления этого шага уходят в шаг, итоговый ответ начнётся заново
         if (asst.reasoning && asst.reasoningMs === undefined) asst = { ...asst, reasoningMs: performance.now() - reasoningStart };
@@ -1221,15 +1590,24 @@ export default function App() {
         };
         reasoningStart = 0;
         show(asst);
-        setLive({ id: asst.id, streaming: true, thinking: false });
+        setMyLive({ id: asst.id, since: startedAt, streaming: true, thinking: false });
 
         for (const call of made) {
           if (ctrl.signal.aborted) {
             patchCall(call.id, { status: 'stopped' });
             continue;
           }
+          if (brokenArgs(call.arguments)) {
+            patchCall(call.id, { status: 'error', output: BROKEN_CALL });
+            if (++errorsInRow >= MAX_ERRORS_IN_ROW) stuck = `${plural(errorsInRow, 'ошибка', 'ошибки', 'ошибок')} подряд`;
+            continue;
+          }
           // Спрашивать ли — по режиму разрешений и по тому, насколько опасно действие
-          const reason = askReason(settingsRef.current.agent.mode, call.name, parseArgs(call.arguments));
+          const mode = settingsRef.current.agent.mode;
+          const reason =
+            call.name === 'web_open' && mode !== 'full' && !urlSeen(String(parseArgs(call.arguments).url ?? ''), [...working.messages, asst])
+              ? 'этого адреса не было в разговоре'
+              : askReason(mode, call.name, parseArgs(call.arguments));
           if (reason !== null) {
             patchCall(call.id, { status: 'pending', askReason: reason || undefined });
             notify(working.title, 'Нужно ваше разрешение', call.id);
@@ -1238,8 +1616,8 @@ export default function App() {
               patchCall(call.id, { status: 'stopped' });
               continue;
             }
-            if (!ok) {
-              patchCall(call.id, { status: 'denied', output: 'Пользователь не разрешил это действие.' });
+            if (ok !== true) {
+              patchCall(call.id, { status: 'denied', output: ok === 'night' ? NIGHT_DENIED : 'Пользователь не разрешил это действие.' });
               continue;
             }
           }
@@ -1247,7 +1625,7 @@ export default function App() {
           try {
             // turn — к этому ответу привязан откат; «стоп» обрывает и долгую команду
             // Обычный чат: только документы, и кладутся они в Документы\Synapane\Файлы
-            if (call.name === IMAGE_TOOL.function.name) {
+            if (call.name === DRAW) {
               const r = await drawForModel(call, ctrl.signal, (info) => patchCall(call.id, { info }));
               patchCall(call.id, r);
               errorsInRow = r.status === 'error' ? errorsInRow + 1 : 0;
@@ -1255,7 +1633,7 @@ export default function App() {
             }
             if (call.name === MEMORY_TOOL.function.name) {
               const args = parseArgs(call.arguments);
-              const r: ToolResult = working.memoryOff ? { ok: false, output: 'Память в этом чате выключена.' } : await api.remember(args);
+              const r: ToolResult = !remembers(working) ? { ok: false, output: 'Память в этом чате выключена.' } : await api.remember(args);
               patchCall(call.id, { status: r.ok ? 'done' : 'error', output: r.output });
               errorsInRow = r.ok ? 0 : errorsInRow + 1;
               if (errorsInRow >= MAX_ERRORS_IN_ROW) stuck = `${plural(errorsInRow, 'ошибка', 'ошибки', 'ошибок')} подряд`;
@@ -1266,15 +1644,20 @@ export default function App() {
               }
               continue;
             }
-            if (!folder && !DOC_TOOL_NAMES.has(call.name)) {
+            const web = WEB_TOOL_NAMES.has(call.name);
+            if (!folder && !web && !DOC_TOOL_NAMES.has(call.name)) {
               patchCall(call.id, { status: 'error', output: `Инструмента ${call.name} в этом чате нет: только make_presentation, make_document, make_spreadsheet.` });
               continue;
             }
-            const where = folder ?? (docsDir ??= await api.docsFolder());
-            const r = await api.runTool(where, call.name, parseArgs(call.arguments), { turn: asst.id, signal: ctrl.signal });
+            const r: ToolResult = call.name === TASKS
+              ? showTasks(call.arguments)
+              : web
+              ? await api.runWebTool(call.name, parseArgs(call.arguments), spaceOf(working), ctrl.signal)
+              : await api.runTool(folder ?? (docsDir ??= await api.docsFolder()), call.name, parseArgs(call.arguments), { turn: asst.id, signal: ctrl.signal });
             // То же действие с теми же параметрами, а файлы с тех пор не менялись: результат будет тем же.
             // Ожидание вывода фоновой команды (read_output) повторять можно — сервер мог ещё не ответить.
-            const sig = `${call.name}|${call.arguments}|${changes}`;
+            if (call.name !== TASKS) acts++;
+            const sig = `${call.name}|${call.arguments}|${changes}${call.name === TASKS ? '|' + acts : ''}`;
             const seen = call.name === 'read_output' ? 0 : (repeats.get(sig) ?? 0) + 1;
             repeats.set(sig, seen);
             let output = r.output;
@@ -1286,41 +1669,47 @@ export default function App() {
             if (errorsInRow >= MAX_ERRORS_IN_ROW) stuck = `${plural(errorsInRow, 'ошибка', 'ошибки', 'ошибок')} подряд`;
             patchCall(call.id, { status: r.ok ? 'done' : 'error', output, info: r.info });
             // Документ готов — сразу показываем его справа, как артефакт
-            if (r.ok && DOC_TOOL_NAMES.has(call.name)) openDocRun({ ...call, status: 'done', output: r.output, info: r.info });
+            if (r.ok && DOC_TOOL_NAMES.has(call.name) && mine()) openDocRun({ ...call, status: 'done', output: r.output, info: r.info });
           } catch (e) {
             if (ctrl.signal.aborted) patchCall(call.id, { status: 'stopped' });
             else patchCall(call.id, { status: 'error', output: (e as Error).message });
           }
         }
         // Написали, пока агент работал: отдаём модели сразу после результатов этого шага
-        if (folder && queueRef.current.length && !ctrl.signal.aborted) {
+        if (folder && mine() && queueRef.current.length && !ctrl.signal.aborted) {
           const note = takeQueue();
           const steps = [...(asst.steps ?? [])];
-          steps[steps.length - 1] = { ...steps[steps.length - 1], note };
+          steps[steps.length - 1] = { ...steps[steps.length - 1], note, noteMs: performance.now() - startedAt };
           asst = { ...asst, steps };
           show(asst);
         }
-        // Промежуточное сохранение: если окно закроют посреди работы, сделанное останется в чате
-        api.saveChat(withTitle({ ...working, updatedAt: Date.now(), messages: [...working.messages, asst] })).catch(() => {});
+        // Промежуточное сохранение: если окно закроют посреди работы, сделанное и его цена останутся в чате
+        asst = { ...asst, stats: statsNow() ?? asst.stats };
+        if (!deleted.current.has(working.id)) api.saveChat(now()).catch(() => {});
         if (ctrl.signal.aborted) throw new DOMException('Остановлено', 'AbortError');
         // Шаг — только картинки: картинка и есть ответ. Модель чата на время рисования выгружалась,
         // и загружать её снова ради «Нарисовал…» — тяжело для компьютера. Загрузится со следующим сообщением.
-        if (made.every((c) => c.name === IMAGE_TOOL.function.name)) break;
+        if (made.every((c) => c.name === DRAW)) break;
         if (stuck) {
-          asst = { ...asst, content: `*Остановился: ${stuck}. Подскажите, как быть дальше, или напишите «продолжай».*` };
+          asst = { ...asst, cut: true, content: `*Остановился: ${stuck}. Подскажите, как быть дальше, или напишите «продолжай».*` };
           break;
         }
-        if (step + 1 >= MAX_AGENT_STEPS) {
-          asst = { ...asst, content: `*Остановился после ${MAX_AGENT_STEPS} шагов. Напишите «продолжай», если нужно ещё.*` };
+        // Утром режим выключат, но уже начатому ответу предел не возвращаем
+        if (nightRef.current?.on) maxSteps = MAX_NIGHT_STEPS;
+        if (step + 1 >= maxSteps) {
+          unfinished = true;
+          asst = { ...asst, cut: true, content: `*Остановился после ${maxSteps} шагов. Напишите «продолжай», если нужно ещё.*` };
           break;
         }
       }
     } catch (e) {
-      if (ctrl.signal.aborted) {
+      if (held) {
+        // Ответ уже готов, оборвался только вопрос про отметки: это не ошибка
+      } else if (ctrl.signal.aborted) {
         asst = { ...asst, stopped: true };
       } else {
         failed = true;
-        asst = { ...asst, content: asst.content + `\n\n**Ошибка:** ${(e as Error).message}` };
+        asst = { ...asst, cut: true, content: asst.content + ERROR_MARK + (e as Error).message };
       }
     }
     // Недописанные вызовы (нажали «стоп», пока модель их писала) не выполнялись — не храним
@@ -1329,66 +1718,87 @@ export default function App() {
     if (asst.reasoning && asst.reasoningMs === undefined && reasoningStart) {
       asst = { ...asst, reasoningMs: performance.now() - reasoningStart };
     }
-    const elapsed = firstTokenAt ? (performance.now() - firstTokenAt) / 1000 : 0;
-    if (timings)
-      asst = {
-        ...asst,
-        stats: {
-          tokens: predicted || timings.predicted_n,
-          tokensPerSecond: timings.predicted_per_second,
-          promptTokens: (timings.cache_n ?? 0) + timings.prompt_n,
-          durationMs: performance.now() - startedAt,
-        },
-      };
-    else if (tokens > 1 && elapsed > 0)
-      asst = { ...asst, stats: { tokens, tokensPerSecond: (tokens - 1) / elapsed, durationMs: performance.now() - startedAt } };
+    asst = { ...asst, stats: statsNow() ?? asst.stats };
 
-    const final: StoredChat = withTitle({ ...working, updatedAt: Date.now(), messages: [...working.messages, asst] });
-    setChat((prev) => (prev && prev.id !== final.id ? prev : final));
-    setLive(null);
-    abortRef.current = null;
-    if (!asst.stopped && !queueRef.current.length) {
+    const final = now();
+    put(final);
+    if (mine()) {
+      setLive(null);
+      abortRef.current = null;
+    }
+    if (deleted.current.has(final.id)) return;
+    const goOn = !!nightRef.current?.on && (unfinished || failed) && !asst.stopped && !queueRef.current.length && mine();
+    if (!asst.stopped && !queueRef.current.length && !goOn) {
       // Ответ из одной картинки: текста после неё нет
-      const drawn = !asst.content && asst.steps?.at(-1)?.calls.filter((c) => c.name === IMAGE_TOOL.function.name);
+      const drawn = !asst.content && asst.steps?.at(-1)?.calls.filter((c) => c.name === DRAW);
       const bad = failed || (drawn && drawn.some((c) => c.status === 'error'));
       notify(final.title, bad ? 'Не получилось, посмотрите ошибку' : drawn && drawn.length ? 'Картинка готова' : 'Ответ готов', asst.id);
     }
     try {
       await api.saveChat(final);
+      // Название пришло, пока ответ сохранялся
+      if (withTitle(final).title !== final.title) await api.saveChat(withTitle(final));
       refreshChats();
-      // Первый ответ готов — пусть модель коротко назовёт чат
-      if (final.messages.length === 2 && !final.titleSource && asst.content && !asst.stopped) void autoTitle(final);
+      // В начале не вышло — пробуем ещё раз, уже по ответу
+      if (asst.content && !asst.stopped && !failed) void nameChat(() => final);
     } catch (e) {
-      showToast((e as Error).message);
+      showToast((e as Error).message, 'error');
     }
     // Осталось в очереди (ответ кончился раньше следующего шага) — отправляем следующим сообщением
-    if (queueRef.current.length) {
+    if (mine() && queueRef.current.length) {
       const text = takeQueue();
-      await generate({ ...final, updatedAt: Date.now(), messages: [...final.messages, { id: uid(), role: 'user', content: text, createdAt: Date.now() }] });
+      return generate({ ...final, updatedAt: Date.now(), messages: [...final.messages, { id: uid(), role: 'user', content: text, createdAt: Date.now() }] });
     }
+    if (!goOn) nightTries.current = 0;
+    else await continueAtNight(final, (asst.steps?.length ?? 0) >= 3, failed, () => mine() && !!nightRef.current?.on && !deleted.current.has(final.id));
+  };
+
+  /** Сколько раз подряд ночью продолжали почти без толку. */
+  const nightTries = useRef(0);
+  /**
+   * Ночной режим: «продолжай» написать некому. Контекст заполнился — сжимаем разговор и идём дальше,
+   * ошибка (пропала связь, сервис перегружен) — ждём минуту и пробуем снова.
+   */
+  const continueAtNight = async (c: StoredChat, moved: boolean, failed: boolean, still: () => boolean) => {
+    nightTries.current = moved ? 0 : nightTries.current + 1;
+    if (nightTries.current > 5) {
+      nightTries.current = 0;
+      return;
+    }
+    if (failed) await new Promise((r) => window.setTimeout(r, 60_000));
+    if (!still()) return;
+    const short = failed && !moved ? c : ((await compactChat(c)) ?? (failed ? c : null));
+    if (!short || short === 'stopped' || !still()) return;
+    const task = [...c.messages].reverse().find((m) => m.role === 'user' && !m.content.startsWith(NIGHT_GO))?.content.slice(0, 4000);
+    await generate({
+      ...short,
+      updatedAt: Date.now(),
+      messages: [...short.messages, { id: uid(), role: 'user', content: NIGHT_GO + (task ? `\n\nЗадача была такая:\n${task}` : ''), createdAt: Date.now() }],
+    });
   };
 
   /**
-   * Название чата от модели: 2–5 слов по первому вопросу и ответу. Идёт после ответа, коротко и без размышлений.
-   * Не получилось — остаётся название из первых слов.
+   * Название чата от модели: 2–5 слов по первым сообщениям, коротко и без размышлений.
+   * '' — говорить пока не о чем («привет») или модель не ответила: остаётся название из первых слов.
    */
-  const autoTitle = async (c: StoredChat, force = false) => {
-    const q = c.messages.find((m) => m.role === 'user');
-    const a = c.messages.find((m) => m.role === 'assistant');
-    if (!q || !a) {
-      if (force) showToast('Название появится после первого ответа модели');
-      return;
-    }
+  const suggestTitle = async (c: StoredChat): Promise<string> => {
+    const mine = c.messages.filter((m) => m.role === 'user').slice(0, 3);
+    const files = mine.flatMap((m) => m.files ?? []).map((f) => f.folder ?? f.name);
+    const text = [...mine.map((m) => m.content), files.length && 'Файлы: ' + [...new Set(files)].slice(0, 5).join(', ')].filter(Boolean).join('\n').slice(0, 600);
+    const reply = c.messages.find((m) => m.role === 'assistant' && m.content && !m.content.includes('**Ошибка:**'))?.content.slice(0, 300);
+    if (text.length < 12 && !reply) return '';
     try {
-      const stream = await api.chatCompletions(
+      const stream = await ask(
+        c,
         {
           messages: [
             {
               role: 'user',
               content:
                 'Придумай короткое название (2–5 слов) для этого разговора — на языке разговора, как заголовок. ' +
-                'Ответь только названием: без кавычек, точки в конце и пояснений.\n\n' +
-                `Пользователь: ${q.content.slice(0, 800)}\n\nОтвет: ${a.content.slice(0, 800)}`,
+                'На само сообщение не отвечай. Напиши только название: без кавычек, точки в конце и пояснений.\n\n' +
+                `Пользователь: ${text}` +
+                (reply ? `\n\nОтвет: ${reply}` : ''),
             },
           ],
           stream: true,
@@ -1401,32 +1811,44 @@ export default function App() {
       let t = '';
       for await (const ch of readChunks(stream)) t += ch.choices[0]?.delta?.content ?? '';
       t = t.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
-      t = t.replace(/^(название|заголовок)\s*:\s*/i, '').replace(/^[«"'*\s]+|[»"'*.\s]+$/g, '').slice(0, 60);
-      if (!t) return;
-      const latest = await api.getChat(c.id);
-      if (!latest || (latest.titleSource && !force)) return;
-      titles.current.set(c.id, { title: t, source: 'auto' });
-      await api.saveChat({ ...latest, title: t, titleSource: 'auto' });
-      setChat((cur) => (cur?.id === c.id ? { ...cur, title: t, titleSource: 'auto' } : cur));
-      refreshChats();
+      return t.replace(/^(название|заголовок)\s*:\s*/i, '').replace(/^[«"'*#\s]+|[»"'*.\s]+$/g, '').slice(0, 60);
     } catch {
-      // модель занята или недоступна — оставляем первые слова
-      if (force) showToast('Не удалось придумать название: модель недоступна');
+      return ''; // модель занята или недоступна
     }
+  };
+  /** Чаты, для которых название уже спросили. */
+  const naming = useRef(new Set<string>());
+  /** Назвать чат, если у него ещё нет названия. current — чат, каким его сохранить прямо сейчас. */
+  const nameChat = async (current: () => StoredChat) => {
+    const c = current();
+    if (c.titleSource || titles.current.has(c.id) || naming.current.has(c.id)) return;
+    naming.current.add(c.id);
+    const title = await suggestTitle(c);
+    naming.current.delete(c.id);
+    // Пока модель думала, чат переименовали или удалили
+    if (!title || titles.current.has(c.id) || deleted.current.has(c.id)) return;
+    titles.current.set(c.id, { title, source: 'auto' });
+    setChat((cur) => (cur?.id === c.id ? withTitle(cur) : cur));
+    await api.saveChat(withTitle(current())).catch(() => {});
+    refreshChats();
   };
   /** «Придумать название» в меню чата: и для старых чатов, и чтобы переназвать. */
   const retitleChat = async (id: string) => {
-    if (status.state !== 'ready' || status.asleep) return showToast('Загрузите модель, чтобы придумать название');
     const c = await api.getChat(id);
-    if (c) await autoTitle(c, true);
+    if (!c) return;
+    const s = statusOf(c);
+    if (s.state !== 'ready' || s.asleep) return showToast('Загрузите модель, чтобы придумать название');
+    const title = await suggestTitle(c);
+    if (!title) return showToast('Не удалось придумать название', 'error');
+    titles.current.set(id, { title, source: 'auto' });
+    setChat((cur) => (cur?.id === id ? withTitle(cur) : cur));
+    await api.saveChat(withTitle((await api.getChat(id)) ?? c));
+    refreshChats();
   };
 
   // ---------- Действия с чатами ----------
   const newChat = useCallback(() => {
-    // Ушли в другой чат — недоставленная очередь к нему не относится
-    queueRef.current = [];
-    setQueued([]);
-    stop();
+    leaveChat();
     setView('chat');
     setChat(null);
     setDraftProjectId(null);
@@ -1434,7 +1856,65 @@ export default function App() {
     setDraftMemory(null);
     setOpenArtifact(null);
     setAttachments(NO_ATTACHMENTS);
-  }, [stop, setOpenArtifact]);
+  }, [leaveChat, setOpenArtifact]);
+  // ---------- Режимы «Локально» и «API» ----------
+  /** Чат, который был открыт в каждом режиме: переключатель возвращает к нему. */
+  const lastChat = useRef<Partial<Record<Space, string>>>({});
+  /** Перейти в другой режим и открыть в нём чат (null — новый). Модель на компьютере не трогаем. */
+  const enterSpace = (s: Space, next: StoredChat | null) => {
+    lastChat.current[space] = chat?.id;
+    leaveChat();
+    closeStart();
+    setOpenArtifact(null);
+    setChat(next);
+    setDraftProjectId(null);
+    setDraftFolder(null);
+    setDraftMemory(null);
+    setView((v) => (v === 'images' || v === 'spending' ? 'chat' : v));
+    setModelsTab('chat');
+    const cur = settingsRef.current;
+    updateSettings({ ...cur, ui: { ...cur.ui, space: s } });
+  };
+  const switchSpace = async (s: Space) => {
+    if (s === space) return;
+    const n = ++opening.current;
+    const id = lastChat.current[s];
+    const next = id && chats.some((c) => c.id === id) ? await api.getChat(id).catch(() => null) : null;
+    if (n === opening.current) enterSpace(s, next);
+  };
+  /** Копия чата в другом режиме: исходный остаётся на месте. */
+  const copyToSpace = async (id: string) => {
+    const c = await api.getChat(id);
+    if (!c) return;
+    const to: Space = spaceOf(c) === 'api' ? 'local' : 'api';
+    if (to === 'api' && !cloudModel()) {
+      enterSpace(to, null);
+      setModelsTab('chat');
+      setView('models');
+      return showToast('Сначала включите модель, потом продолжите в ней чат');
+    }
+    const { space: _s, model: _m, contextScale: _c, memoryOff: _o, memoryCloud: _i, pinned: _p, ...rest } = c;
+    const now = Date.now();
+    const copy: StoredChat = { ...rest, id: uid(), ...(to === 'api' ? { space: 'api' as const } : {}), createdAt: now, updatedAt: now };
+    try {
+      if (copy.projectId) await showProjectIn(copy.projectId, to);
+      await api.saveChat(copy);
+    } catch (e) {
+      return showToast((e as Error).message, 'error');
+    }
+    refreshChats();
+    enterSpace(to, copy);
+    setView('chat');
+    showToast('Это копия, исходный чат остался на месте', 'ok');
+  };
+  /** Включить модель по API: для новых чатов и для открытого сейчас. */
+  const pickCloudModel = async (id: string) => {
+    await api.switchModel(id);
+    setCloud(await api.getCloud());
+    if (!chat || !online || live) return;
+    setChat((prev) => (prev?.id === chat.id ? { ...prev, model: id } : prev));
+    await api.saveChat({ ...chat, model: id });
+  };
   /** «+» у проекта в боковой панели: новый чат сразу в этом проекте и его папке. */
   const newChatInProject = useCallback(
     (id: string, folder?: string) => {
@@ -1450,35 +1930,40 @@ export default function App() {
       const p = await api.pickFolder();
       if (p) newChatInProject(await projectForFolder(p), p);
     } catch (e) {
-      showToast((e as Error).message);
+      showToast((e as Error).message, 'error');
     }
   };
   const openChat = async (id: string) => {
+    if (chat?.id === id) return setView('chat');
+    const n = ++opening.current;
+    const c = await api.getChat(id);
+    if (!c || n !== opening.current) return;
     // Чат рисования открывается на странице «Изображения», модель чата для него не нужна
-    if (chats.find((c) => c.id === id)?.kind === 'images') {
-      const c = await api.getChat(id);
-      if (c) {
-        setImagesOpen(c);
-        setImagesId(c.id);
-        setView('images');
-      }
-      return;
+    if (c.kind === 'images') {
+      if (online) enterSpace('local', null);
+      setImagesOpen(c);
+      setImagesId(c.id);
+      return setView('images');
+    }
+    // Нашли в поиске чат другого режима — режим переключается вместе с ним
+    if (spaceOf(c) !== space) enterSpace(spaceOf(c), c);
+    else {
+      leaveChat();
+      setOpenArtifact(null);
+      setChat(c);
     }
     setView('chat');
-    if (chat?.id === id) return;
-    queueRef.current = [];
-    setQueued([]);
-    stop();
-    setOpenArtifact(null);
-    setChat(await api.getChat(id));
   };
   /** Открыть артефакт со страницы «Артефакты»: переходим в его чат и открываем панель. */
   const openArtifactFromList = async (a: ArtifactSummary) => {
-    setView('chat');
     if (chat?.id !== a.chatId) {
-      stop();
-      setChat(await api.getChat(a.chatId));
+      const n = ++opening.current;
+      const c = await api.getChat(a.chatId);
+      if (!c || n !== opening.current) return;
+      leaveChat();
+      setChat(c);
     }
+    setView('chat');
     setOpenArtifact({ messageId: a.messageId, start: a.start });
   };
   // ---------- Проекты (рабочие папки) ----------
@@ -1493,7 +1978,7 @@ export default function App() {
   /** Удалить проект: чаты остаются (без проекта), папка на диске не трогается. */
   const deleteProject = async (id: string) => {
     setConfirmDeleteProject(null);
-    await api.deleteProject(id);
+    await api.deleteProject(id, space);
     if (draftProjectId === id) {
       setDraftProjectId(null);
       setDraftFolder(null);
@@ -1505,10 +1990,51 @@ export default function App() {
   /** Все чаты одним JSON-файлом. */
   const exportChats = async () => {
     const all = (await Promise.all(chats.map((c) => api.getChat(c.id, true)))).filter(Boolean);
-    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), chats: all }, null, 2)], {
+    const usage = await api.shareUsage().catch(() => undefined);
+    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), chats: all, usage }, null, 2)], {
       type: 'application/json',
     });
     saveFile(`synapane-чаты-${new Date().toISOString().slice(0, 10)}.json`, blob);
+  };
+  /** Вернуть чаты из такого файла. Те, что уже есть, не трогаем: здесь они могли уйти дальше. */
+  const importChats = async (file: File) => {
+    try {
+      const { chats: list, usage } = readBackup(await file.text());
+      const have = new Set((await api.listChats()).map((c) => c.id));
+      const fresh = [...new Map(list.filter((c) => !have.has(c.id)).map((c) => [c.id, c])).values()];
+      const allowed = new Set((await api.listFolders()).map((f) => f.toLowerCase()));
+      const known = await api.listProjects();
+      for (const c of fresh) {
+        // Папки на этом компьютере нет или её здесь не выбирали — чат возвращается обычным, без папки
+        const folder = c.folder && allowed.has(c.folder.toLowerCase()) ? c.folder : undefined;
+        let pr = folder ? known.find((x) => x.folder?.toLowerCase() === folder.toLowerCase()) : undefined;
+        if (folder && !pr) {
+          const now = Date.now();
+          const full: Project = { id: uid(), name: folderName(folder), description: '', folder, spaces: [spaceOf(c)], instructions: '', files: [], createdAt: now, updatedAt: now };
+          await api.saveProject(full);
+          pr = { id: full.id, name: full.name, description: '', folder, spaces: full.spaces, chatCount: 0, updatedAt: now };
+          known.push(pr);
+        }
+        deleted.current.delete(c.id);
+        await api.saveChat({ ...c, folder, projectId: pr?.id });
+      }
+      const spent = !!usage && (await api.takeUsage(usage).catch(() => ({ added: false }))).added;
+      refreshChats();
+      refreshProjects();
+      const same = list.length - fresh.length;
+      showToast(
+        !fresh.length && spent
+          ? 'Расходы добавлены, чаты уже были'
+          : !list.length
+          ? 'В файле нет ни одного чата'
+          : !fresh.length
+            ? 'Все чаты из файла уже есть'
+            : `Вернул ${plural(fresh.length, 'чат', 'чата', 'чатов')}${same ? `, уже были: ${same}` : ''}`,
+        fresh.length || spent ? 'ok' : 'info',
+      );
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    }
   };
   /** «Скачать»: один чат файлом Markdown. */
   const downloadChat = async (id: string) => {
@@ -1527,12 +2053,13 @@ export default function App() {
     refreshChats();
   };
   const deleteAllChats = async () => {
-    stop();
+    for (const c of chats) deleted.current.add(c.id);
+    leaveChat();
     setChat(null);
     setOpenArtifact(null);
     await api.deleteAllChats();
     refreshChats();
-    showToast('Все чаты удалены');
+    showToast('Все чаты удалены', 'ok');
   };
 
   const renameChat = async (id: string, title: string) => {
@@ -1545,8 +2072,9 @@ export default function App() {
   };
   const deleteChats = async (ids: string[]) => {
     setConfirmDelete(null);
+    for (const id of ids) deleted.current.add(id);
     if (chat && ids.includes(chat.id)) {
-      stop();
+      leaveChat();
       setChat(null);
     }
     // Удалили открытый чат рисования — страница «Изображения» начинает с чистого листа
@@ -1557,7 +2085,7 @@ export default function App() {
     }
     let failed = 0;
     for (const id of ids) await api.deleteChat(id).catch(() => failed++);
-    if (failed) showToast(`Не получилось удалить: ${plural(failed, 'чат', 'чата', 'чатов')}`);
+    if (failed) showToast(`Не получилось удалить: ${plural(failed, 'чат', 'чата', 'чатов')}`, 'error');
     refreshChats();
   };
 
@@ -1573,6 +2101,8 @@ export default function App() {
         return pickFolder();
       case 'settings':
         return setSettingsOpen(true);
+      case 'command':
+        return setCommand({ name: '', text: '' });
       case 'compact':
         return compactNow ? compactNow() : showToast('Разговор ещё слишком короткий для сжатия');
       case 'rename':
@@ -1600,6 +2130,10 @@ export default function App() {
         // Ctrl+. — показать или скрыть правую панель
         e.preventDefault();
         togglePanelRef.current();
+      } else if ((k === 'KeyD' || k === 'KeyF') && e.shiftKey) {
+        // Браузер по этим сочетаниям делает своё — перехватываем всегда
+        e.preventDefault();
+        openToolRef.current(k === 'KeyD' ? 'changes' : 'files');
       } else if (k === 'KeyB' && !e.shiftKey) {
         e.preventDefault();
         updateSettings({ ...settings, ui: { ...settings.ui, sidebarCollapsed: !settings.ui.sidebarCollapsed } });
@@ -1613,17 +2147,28 @@ export default function App() {
   // ?browser=1 — открыто ярлыком «Synapane в браузере»: там установка не нужна
   const inTab =
     window.matchMedia('(display-mode: browser)').matches && !new URLSearchParams(window.location.search).has('browser');
-  // Первоначальная настройка — раньше всего остального: без неё модель не запускается
-  if (status.state === 'setup' || setupOpen)
+  // Режим неизвестен, пока не пришли настройки — пустой фон, а не чужой экран
+  if (!loaded || (online && !cloud)) return <div className="loading-screen" />;
+  // Первоначальная настройка — раньше всего остального. Выбрали только API, а потом открыли «Локально» — остаются шаги про модель
+  const { setupDone } = settings.model;
+  const localOnly = setupDone && !setupOpen && !online && local.state === 'setup';
+  if (setupOpen || localOnly || (!setupDone && local.state === 'setup'))
     return (
       <SetupWizard
-        onCancel={status.state === 'setup' ? undefined : () => setSetupOpen(false)}
-        onDone={() => {
+        key={localOnly ? 'local' : 'all'}
+        localOnly={localOnly}
+        onCancel={!setupDone ? undefined : localOnly ? () => enterSpace('api', null) : () => setSetupOpen(false)}
+        onDone={async (withLocal) => {
+          const [s, c] = await Promise.all([api.getSettings(), api.getCloud()]);
+          const full = withDefaults(s);
           setSetupOpen(false);
           setSettingsOpen(false);
-          setStatus({ state: 'loading', progress: 0, message: 'Запускаю модель…' });
+          setSettings(full);
+          setCloud(c);
+          if (chat && spaceOf(chat) !== full.ui.space) newChat();
+          closeStart();
+          if (withLocal) setLocal({ state: 'loading', progress: 0, message: 'Запускаю модель…' });
           pollStatus.current();
-          api.getSettings().then((x) => setSettings(withDefaults(x)), () => {});
           api.getAppInfo().then(setAppInfo, () => {});
         }}
       />
@@ -1636,22 +2181,24 @@ export default function App() {
       <StartScreen
         onStart={(path, current) => {
           // Экран загрузки сразу, в том же кадре: иначе на миг мелькнёт само окно
-          setStatus({ state: 'loading', progress: 0, message: 'Загружаю модель в видеокарту…' });
+          setLocal({ state: 'loading', progress: 0, message: 'Загружаю модель в видеокарту…' });
           closeStart();
           if (current) void wakeModel();
           else
             api.switchModel(path).then(modelSwitched, (e) => {
-              showToast((e as Error).message);
+              showToast((e as Error).message, 'error');
               pollStatus.current();
             });
         }}
         onSkip={closeStart}
       />
     );
-  if (status.state !== 'ready')
+  // Не собрался сам интерфейс — это видно и в режиме «API»; остальные беды модели на компьютере ему не мешают
+  if (status.state !== 'ready' || (local.state === 'error' && local.title))
     return (
       <LoadingScreen
-        status={status}
+        status={local}
+        onApi={!online ? () => void switchSpace('api') : undefined}
         onRetry={async () => {
           await api.retryStart();
           // Помощник пересобирает интерфейс и/или запускает модель; страница подождёт свежую сборку
@@ -1661,11 +2208,12 @@ export default function App() {
     );
 
   const empty = !chat || chat.messages.length === 0;
+  const movedTasks = movedLists(chat?.messages ?? []);
   const agentCtx = {
     decide: (id: string, ok: boolean) => decisions.current.get(id)?.(ok),
     openPreview: (url: string, title: string) => openTab({ kind: 'site', url, title }),
     fileUrl: (p: string) => (currentFolder ? api.previewUrl(currentFolder, p) : null),
-    openFile: (folder: string, p: string, reveal: boolean) => api.openFile(folder, p, reveal).catch((e) => showToast((e as Error).message)),
+    openFile: (folder: string, p: string, reveal: boolean) => api.openFile(folder, p, reveal).catch((e) => showToast((e as Error).message, 'error')),
     openDoc: (run: ToolRun) => openDocRun(run),
     openImage: (src: string, model?: string) => setLightbox({ src, model }),
   };
@@ -1674,10 +2222,11 @@ export default function App() {
   const shownToModel = chat ? visibleMessages(chat.messages, chatCompact) : [];
   /** Ручное сжатие: есть что пересказать и модель свободна. */
   const compactNow =
-    chat && !streaming && shownToModel.length >= 2 ? () => void compactChat(chat).then((r) => r && r !== 'stopped' && showToast('Контекст сжат')) : undefined;
+    chat && !streaming && shownToModel.length >= 2 ? () => void compactChat(chat).then((r) => r && r !== 'stopped' && showToast('Контекст сжат', 'ok')) : undefined;
   const context = contextBreakdown({
     // В режиме папки вместо правил артефактов — правила агента и описания инструментов
-    rules: currentFolder ? agentRules(folderName(currentFolder)) + JSON.stringify(CODE_TOOLS) : ARTIFACT_RULES,
+    rules: (currentFolder ? agentRules(folderName(currentFolder)) + JSON.stringify(CODE_TOOLS) : ARTIFACT_RULES) + webText,
+    project: projectRules,
     profile: settings.profile.instructions,
     memory: memoryText,
     summary: chatCompact?.summary,
@@ -1688,11 +2237,18 @@ export default function App() {
   const scaleTokens = (n: number) => Math.min(n * (status.baseContextSize ?? 8192), status.maxContextSize ?? Infinity);
   const scaleLabel = (n: number) => Math.round(scaleTokens(n) / 1024);
   const nowScale = settings.model.contextScale;
-  const offerScale = !streaming && !scaleAnswered && chatScale && scaleTokens(chatScale) !== scaleTokens(nowScale) ? chatScale : null;
+  const offerScale = !online && !streaming && !scaleAnswered && chatScale && scaleTokens(chatScale) !== scaleTokens(nowScale) ? chatScale : null;
   const collapsed = narrow || settings.ui.sidebarCollapsed;
+  const spaceChats = chats.filter((c) => spaceOf(c) === space);
+  // Проект = рабочая папка; старые проекты без папки не показываем — их чаты идут как обычные
+  const spaceProjects = projects.filter((x) => x.folder && (inSpace(x, space) || spaceChats.some((c) => c.projectId === x.id)));
+  /** Чат по API начать не с чем: вместо пустого чата показываем, где включить модель. */
+  const needModel = online && !chat && !cloudModel();
+  const page: View = view === 'chat' && needModel ? 'models' : view;
   const composer = (
     <Composer
       prefill={prefill}
+      tall={empty}
       images={attachments.images}
       files={attachments.files}
       onAddFiles={addFiles}
@@ -1718,42 +2274,60 @@ export default function App() {
         setModelsTab('voice');
         setView('models');
       }}
-      onError={(t) => showToast(t, 5000)}
-      autoFocusKey={(chat?.id ?? 'new') + view}
+      onError={(t) => showToast(t, 'error')}
+      autoFocusKey={(chat?.id ?? 'new') + view + space}
       context={context}
-      chat={settings.chat}
-      onChatChange={(c) => updateSettings({ ...settings, chat: c })}
+      chat={{ ...settings.chat, web: webNow }}
+      onChatChange={(c) => updateSettings({ ...settings, chat: { ...c, web: online ? settings.chat.web : c.web, webApi: online ? c.web : settings.chat.webApi } })}
       project={activeProject ? { id: activeProject.id, name: activeProject.name } : null}
-      projects={projects}
+      projects={spaceProjects}
+      folder={currentFolder}
       onProjectChange={(id) => setChatProject(id)}
       onPickWorkFolder={pickWorkFolder}
       onNewWorkFolder={() => setNewFolderOpen('chat')}
       memoryOn={memoryOn}
       onMemoryChange={setMemoryOn}
+      ownCommands={settings.commands}
+      canWeb={canRemember || status.state !== 'ready'}
       onCompact={compactNow}
       onOpenImage={(src: string) => setLightbox({ src })}
+      onOpenFiles={openAttached}
       sendKey={settings.ui.sendKey}
-      gpu={{
-        tps: live?.liveTps ?? [...(chat?.messages ?? [])].reverse().find((m) => m.stats?.tokensPerSecond)?.stats?.tokensPerSecond,
-        asleep: status.state === 'ready' && !!status.asleep,
-        locked: streaming,
-        onUnload: unloadModel,
-        onWake: wakeModel,
+      gpu={
+        // В чате по API видеокарта нужна, только чтобы освободить её от модели на компьютере
+        local.state === 'ready' && (!online || !local.asleep)
+          ? {
+              tps: online ? undefined : (live?.liveTps ?? [...(chat?.messages ?? [])].reverse().find((m) => m.stats?.tokensPerSecond)?.stats?.tokensPerSecond),
+              asleep: !!local.asleep,
+              locked: !online && streaming,
+              onUnload: unloadModel,
+              onWake: wakeModel,
+            }
+          : undefined
+      }
+      modelName={status.model || 'Выберите модель'}
+      cloud={online ? { models: cloud?.models ?? [], current: cloudModel(chat?.model)?.id, via: cloudVia } : undefined}
+      onSwitchModel={(id) => (online ? pickCloudModel(id) : api.switchModel(id).then(modelSwitched)).catch((e) => showToast((e as Error).message, 'error'))}
+      onOpenModels={() => {
+        setModelsTab('chat');
+        setView('models');
       }}
-      modelName={status.model}
-      onSwitchModel={(path) => api.switchModel(path).then(modelSwitched, (e) => showToast((e as Error).message))}
-      onOpenModels={() => setView('models')}
       contextSize={status.contextSize}
     />
   );
   // Артефакты чата с версиями и применёнными правками
   const resolved = chat ? resolveArtifacts(chat.messages, live?.id) : new Map<string, Artifact>();
   resolvedRef.current = resolved;
-  const activePane = view === 'chat' ? (tabs.find((t) => t.id === activeTab) ?? null) : null;
+  const activePane = page === 'chat' ? (tabs.find((t) => t.id === activeTab) ?? null) : null;
   const openArtifact = activePane?.kind === 'artifact' ? activePane.ref : null;
   const panelArtifact = openArtifact ? (resolved.get(artifactKey(openArtifact.messageId, openArtifact.start)) ?? null) : null;
   const paneTabs: PaneTabInfo[] = tabs.map((t) => {
     if (t.kind === 'site') return { id: t.id, title: t.title, icon: <I.Browser size={14} /> };
+    if (t.kind === 'home') return { id: t.id, title: 'Новая вкладка', icon: <I.PanelRight size={14} /> };
+    if (t.kind === 'files') return { id: t.id, title: 'Файлы', icon: <I.Folder size={14} /> };
+    if (t.kind === 'changes') return { id: t.id, title: 'Изменения', icon: <I.Changes size={14} /> };
+    if (t.kind === 'attached') return { id: t.id, title: t.view.name.split('/').pop()!, icon: t.view.folder ? <I.Folder size={14} /> : <I.FileKind name={t.view.name} size={14} /> };
+    if (t.kind === 'file') return { id: t.id, title: t.path.split('/').pop()!, icon: <I.FileKind name={t.path} size={14} /> };
     if (t.kind === 'doc')
       return {
         id: t.id,
@@ -1781,7 +2355,7 @@ export default function App() {
           kind: 'artifact',
           title: a.title,
           meta: a.versions && a.versions > 1 ? `v${a.version}` : 'Артефакт',
-          icon: a.lang === 'svg' ? <I.Shapes size={15} /> : <I.Artifacts size={15} />,
+          icon: a.lang === 'svg' ? <I.Shapes size={16} /> : <I.Artifacts size={16} />,
           open: () => setOpenArtifact({ messageId: m.id, start: a.start }),
         });
       }
@@ -1796,12 +2370,12 @@ export default function App() {
               kind: 'doc',
               title: f,
               meta: kind,
-              icon: c.name === 'make_presentation' ? <I.Slides size={15} /> : c.name === 'make_spreadsheet' ? <I.Sheet size={15} /> : <I.Doc size={15} />,
+              icon: c.name === 'make_presentation' ? <I.Slides size={16} /> : c.name === 'make_spreadsheet' ? <I.Sheet size={16} /> : <I.Doc size={16} />,
               open: () => openDocRun(c),
             });
           } else if (c.info?.url) {
             const url = c.info.url;
-            add('url:' + url, { id: c.id, kind: 'site', title: url.replace(/^https?:\/\//, ''), meta: 'Сайт', icon: <I.Browser size={15} />, open: () => agentCtx.openPreview(url, url.replace(/^https?:\/\//, '')) });
+            add('url:' + url, { id: c.id, kind: 'site', title: url.replace(/^https?:\/\//, ''), meta: 'Сайт', icon: <I.Browser size={16} />, open: () => agentCtx.openPreview(url, url.replace(/^https?:\/\//, '')) });
           } else if ((c.name === 'write_file' || c.name === 'edit_file') && chat.folder) {
             const path = String(parseArgs(c.arguments).path ?? '');
             if (!path) continue;
@@ -1811,11 +2385,11 @@ export default function App() {
               kind: /\.html?$/i.test(path) ? 'site' : 'file',
               title: path,
               meta: /\.html?$/i.test(path) ? 'Страница' : 'Файл',
-              icon: <I.FileNew size={15} />,
+              icon: <I.FileNew size={16} />,
               open: () => {
                 const url = /\.html?$/i.test(path) ? api.previewUrl(folder, path) : null;
                 if (url) agentCtx.openPreview(url, path);
-                else api.openFile(folder, path, true).catch((e) => showToast((e as Error).message));
+                else openTab({ kind: 'file', folder, path: path.replace(/\\/g, '/').replace(/^\.\//, '') });
               },
             });
           }
@@ -1823,23 +2397,33 @@ export default function App() {
     }
     results.push(...[...seen.values()].reverse());
   }
-  const panelOpen = view === 'chat' && tabs.length > 0;
+  const panelOpen = page === 'chat' && tabs.length > 0;
   /** «Боковая панель»: открыта — скрыть (запомнив вкладки); скрыта — вернуть их или открыть последний результат. */
   const togglePanel = () => {
     if (!chat) return;
     if (panelOpen) {
       lastPanel.current = { chatId: chat.id, tabs, active: activeTab };
       closePanel();
-    } else if (lastPanel.current?.chatId === chat.id) {
+    } else if (lastPanel.current?.chatId === chat.id && lastPanel.current.tabs.length) {
       window.clearTimeout(closeTimer.current);
       setPanelClosing(false);
       setTabs(lastPanel.current.tabs);
       setActiveTab(lastPanel.current.active);
     }
-    else if (results[0]) results[0].open();
-    else showToast('В этом чате пока нет артефактов и документов');
+    else openTab({ kind: 'home' });
   };
   togglePanelRef.current = togglePanel;
+  openToolRef.current = (kind) => {
+    if (view === 'chat' && chat && currentFolder) openTab({ kind, folder: currentFolder });
+  };
+  // Меняется, когда агент что-то сделал в папке: по нему вкладки «Файлы» и «Изменения» обновляются
+  const turns = chatTurns(chat);
+  let done = 0;
+  for (const m of chat?.messages ?? []) {
+    if (m.undone) done++;
+    for (const st of m.steps ?? []) for (const c of st.calls) if (c.status === 'done' || c.status === 'error' || c.status === 'stopped') done++;
+  }
+  const rev = `${turns.length}.${done}.${reverts}`;
 
   return (
     <ArtifactContext.Provider
@@ -1848,9 +2432,11 @@ export default function App() {
     <AgentContext.Provider value={agentCtx}>
     <div className={'app' + (panelOpen && panelFull && !panelClosing ? ' panel-full' : '')}>
       <Sidebar
-        chats={chats}
-        // Проект = рабочая папка; старые проекты без папки не показываем — их чаты идут как обычные
-        projects={projects.filter((x) => x.folder)}
+        space={space}
+        onSpace={(s) => void switchSpace(s)}
+        onCopy={(id) => void copyToSpace(id)}
+        chats={spaceChats}
+        projects={spaceProjects}
         onNewInProject={(id) => newChatInProject(id)}
         onNewProjectFromFolder={newProjectFromFolder}
         onNewProjectBlank={() => setNewFolderOpen('project')}
@@ -1858,7 +2444,7 @@ export default function App() {
         onDeleteProject={(id, name) => setConfirmDeleteProject({ id, name })}
         currentId={chat?.id ?? null}
         imagesId={imagesId}
-        view={view}
+        view={page}
         collapsed={collapsed}
         width={sidebarWidth}
         onToggle={() =>
@@ -1868,9 +2454,12 @@ export default function App() {
         }
         onResize={(w, done) => {
           setSidebarWidth(w);
-          if (done) updateSettings({ ...settings, ui: { ...settings.ui, sidebarWidth: w } });
+          if (done) updateSettings({ ...settings, ui: { ...settings.ui, sideWidth: w } });
         }}
-        onNew={newChat}
+        onNew={() => {
+          newChat();
+          if (needModel) showToast('Сначала включите модель');
+        }}
         onSearch={() => setSearchOpen(true)}
         onNavigate={(v) => {
           // «Изображения» в боковой панели — всегда главная страница рисования, а не последний чат
@@ -1888,7 +2477,19 @@ export default function App() {
         onAutoTitle={retitleChat}
         onDelete={(id) => setConfirmDelete([id])}
         onDeleteMany={setConfirmDelete}
+        nav={settings.ui.nav[space]}
+        onHideNav={(id) => {
+          const cur = settings.ui.nav[space];
+          updateSettings({ ...settings, ui: { ...settings.ui, nav: { ...settings.ui.nav, [space]: { ...cur, hidden: [...cur.hidden, id] } } } });
+        }}
+        onEditNav={() => {
+          setSettingsTab('look');
+          setSettingsOpen(true);
+          setTimeout(() => document.getElementById('nav-edit')?.scrollIntoView({ block: 'center' }), 50);
+        }}
         onSettings={() => setSettingsOpen(true)}
+        night={night && (night.on || night.closing || night.doneAt ? 'Ночной режим' : night.closed.length ? 'Вернуть программы' : null)}
+        onNight={() => setNightOpen(true)}
         onUpdateFound={() => {
           setSettingsTab('about');
           setSettingsOpen(true);
@@ -1896,17 +2497,22 @@ export default function App() {
         onNotice={showToast}
       />
 
-      {view === 'artifacts' && (
+      {page === 'artifacts' && (
         <main className="main">
-          <ArtifactsPage onOpen={openArtifactFromList} onNew={newChat} />
+          <ArtifactsPage chats={spaceChats} onOpen={openArtifactFromList} onNew={newChat} />
         </main>
       )}
-      {view === 'images' && (
+      {page === 'images' && (
         <main className="main">
           <ImagesPage
             key={imagesKey}
             model={settings.images.model}
-            onModel={(id) => updateSettings({ ...settings, images: { model: id } })}
+            onModel={(id) => updateSettings({ ...settings, images: { ...settings.images, model: id } })}
+            translator={settings.images.translator}
+            onOpenTranslators={() => {
+              setModelsTab('translate');
+              setView('models');
+            }}
             attachRef={imagesAttach}
             open={imagesOpen}
             onSaved={refreshChats}
@@ -1922,31 +2528,53 @@ export default function App() {
               setModelsTab('voice');
               setView('models');
             }}
-            onVoiceError={(t) => showToast(t, 5000)}
+            onVoiceError={(t) => showToast(t, 'error')}
           />
         </main>
       )}
-      {view === 'models' && (
+      {page === 'spending' && (
+        <main className="main">
+          <SpendingPage connections={cloud?.connections ?? []} current={cloudModel(chat?.model)?.service} onOpenChat={openChat} onConnect={cloud?.connections.length ? undefined : () => setView('models')} />
+        </main>
+      )}
+      {page === 'models' && online && cloud && (
+        <main className="main">
+          <CloudPage
+            cloud={cloud}
+            current={cloudModel(chat?.model)?.id}
+            onCloud={setCloud}
+            onPick={pickCloudModel}
+            onNotice={showToast}
+            tab={modelsTab === 'voice' ? 'voice' : 'chat'}
+            onTab={setModelsTab}
+            voiceModel={settings.voice.model}
+            onVoiceModel={(id) => updateSettings({ ...settings, voice: { ...settings.voice, model: id } })}
+          />
+        </main>
+      )}
+      {page === 'models' && !online && (
         <main className="main">
           <ModelsPage
             tab={modelsTab}
             onTab={setModelsTab}
-            onSwitched={modelSwitched}
+            onSwitched={() => modelSwitched()}
             voiceModel={settings.voice.model}
             onVoiceModel={(id) => updateSettings({ ...settings, voice: { ...settings.voice, model: id } })}
             imageModel={settings.images.model}
             onImageModel={(id) => updateSettings({ ...settings, images: { ...settings.images, model: id } })}
+            translator={settings.images.translator}
+            onTranslator={(id) => updateSettings({ ...settings, images: { ...settings.images, translator: id } })}
           />
         </main>
       )}
-      {view === 'chat' && (
+      {page === 'chat' && (
         <main className={'main' + (empty ? ' empty' : '')}>
           {chat && !empty && (
             <header className="chat-title">
               <ChatActions
                 results={results}
                 folder={currentFolder ? { name: activeProject?.name ?? folderName(currentFolder), path: currentFolder } : null}
-                onRevealFolder={() => currentFolder && api.openFile(currentFolder, '.', false).catch((e) => showToast((e as Error).message))}
+                onRevealFolder={() => currentFolder && api.openFile(currentFolder, '.', false).catch((e) => showToast((e as Error).message, 'error'))}
                 panelOpen={panelOpen}
                 onTogglePanel={togglePanel}
               />
@@ -1961,7 +2589,7 @@ export default function App() {
               {/* У чата в проекте папка — это и есть проект, второй раз не пишем */}
               {chat.folder && !activeProject && (
                 <span className="chat-title-folder">
-                  <I.WorkFolder size={13} />
+                  <I.WorkFolder size={14} />
                   {folderName(chat.folder)}
                 </span>
               )}
@@ -1969,7 +2597,7 @@ export default function App() {
             </header>
           )}
           {!empty && (
-            <div className="messages" ref={scrollRef} onScroll={onScroll}>
+            <div className="messages" ref={scrollRef} onScroll={onScroll} onClick={onExpand}>
               <div className="messages-inner">
                 {chat!.messages.map((m, i) => (
                   <Fragment key={m.id}>
@@ -1978,11 +2606,15 @@ export default function App() {
                       message={m}
                       live={live?.id === m.id ? { ...live, wake: wakePct ?? undefined } : undefined}
                       onOpenImage={(src: string) => setLightbox({ src })}
+                      onOpenFiles={openAttached}
                       isLast={i === chat!.messages.length - 1}
                       busy={streaming}
+                      listMoved={movedTasks.has(m.id)}
+                      onResume={resume}
                       onRegenerate={regenerate}
                       onVersion={(j) => pickVersion(m.id, j)}
                       onEdit={(text) => editMessage(m.id, text)}
+                      onCommand={(text) => setCommand({ name: '', text })}
                       onUndo={() => setConfirmUndo(m.id)}
                     />
                     {chatCompact?.upTo === m.id && <CompactMark compact={chatCompact} />}
@@ -2000,17 +2632,17 @@ export default function App() {
             )}
             {empty && (
               <div className="greeting">
-                <Logo size={40} />
+                <Logo size={40} sound />
                 <h1>
                   {greeting()}
-                  {settings.profile.name.trim() && `, ${settings.profile.name.trim()}`}
+                  {settings.profile.greet && settings.profile.name.trim() && `, ${settings.profile.name.trim()}`}
                 </h1>
               </div>
             )}
             {offerScale && (
               <div className="scale-offer" role="status">
                 <span>
-                  {chat ? 'В этом чате' : 'В этом проекте'} память модели была {scaleLabel(offerScale)} тыс. токенов, сейчас {scaleLabel(nowScale)} тыс.
+                  {chat ? 'В этом чате' : 'В этом проекте'} контекст был {scaleLabel(offerScale)} тыс. токенов, сейчас {scaleLabel(nowScale)} тыс.
                 </span>
                 <button className="btn small" onClick={keepScale}>
                   Оставить {scaleLabel(nowScale)} тыс.
@@ -2027,11 +2659,10 @@ export default function App() {
               </div>
             )}
             {composer}
-            {empty && <Starters onPick={(text) => setPrefill({ text, n: Date.now() })} />}
           </div>
           {/* Всегда в самом низу окна, и в пустом чате тоже */}
           <div className="disclaimer">
-            {usingMock ? 'Режим разработки: отвечает заглушка, а не модель.' : 'Модель работает локально и может ошибаться.'}
+            {usingMock ? 'Режим разработки: отвечает заглушка, а не модель.' : online ? `Модель работает ${status.cloud && status.model ? `через ${status.cloud}` : 'по API'} и может ошибаться.` : 'Модель работает локально и может ошибаться.'}
           </div>
         </main>
       )}
@@ -2039,7 +2670,6 @@ export default function App() {
         <SidePanel
           tabs={paneTabs}
           active={activeTab}
-          results={results}
           width={artifactWidth}
           full={panelFull}
           sideWidth={collapsed ? 56 : sidebarWidth}
@@ -2050,16 +2680,68 @@ export default function App() {
           closing={panelClosing}
           onPick={setActiveTab}
           onCloseTab={closeTab}
+          onAdd={() => openTab({ kind: 'home' })}
         >
           {/* Все вкладки живут, пока открыты: сайт или артефакт не перезапускаются при переключении */}
           {tabs.map((t) => {
             let page: ReactNode = null;
             if (t.kind === 'site') page = <SiteView url={t.url} title={t.title} />;
+            else if (t.kind === 'home')
+              page = (
+                <HomeView
+                  folder={currentFolder}
+                  turns={turns}
+                  rev={rev}
+                  results={results}
+                  onChanges={() => openToolRef.current('changes')}
+                  onFiles={() => openToolRef.current('files')}
+                />
+              );
+            else if (t.kind === 'files')
+              page = (
+                <FilesView
+                  folder={t.folder}
+                  name={folderName(t.folder)}
+                  rev={rev}
+                  onOpen={(path) => openTab({ kind: 'file', folder: t.folder, path })}
+                  onReveal={() => agentCtx.openFile(t.folder, '.', false)}
+                />
+              );
+            else if (t.kind === 'file')
+              page = (
+                <FileView
+                  folder={t.folder}
+                  path={t.path}
+                  rev={rev}
+                  onPage={() => agentCtx.openPreview(api.previewUrl(t.folder, t.path), t.path)}
+                  onReveal={() => agentCtx.openFile(t.folder, t.path, true)}
+                />
+              );
+            else if (t.kind === 'attached')
+              page = (
+                <AttachedFileView
+                  key={tabKey(t)}
+                  view={t.view}
+                  onOpen={(f) => openAttached({ name: f.name, files: [f] })}
+                  onError={(text) => showToast(text, 'error')}
+                />
+              );
+            else if (t.kind === 'changes')
+              page = (
+                <ChangesView
+                  folder={t.folder}
+                  turns={turns}
+                  rev={rev}
+                  busy={live !== null}
+                  onOpen={(path) => openTab({ kind: 'file', folder: t.folder, path })}
+                  onRevert={(path) => setConfirmRevert({ folder: t.folder, path })}
+                />
+              );
             else if (t.kind === 'doc')
               page = (
                 <DocPreviewView
                   doc={t.doc}
-                  onOpenFile={(reveal) => api.openFile(t.doc.folder, t.doc.file, reveal).catch((e) => showToast((e as Error).message))}
+                  onOpenFile={(reveal) => api.openFile(t.doc.folder, t.doc.file, reveal).catch((e) => showToast((e as Error).message, 'error'))}
                 />
               );
             else {
@@ -2079,7 +2761,7 @@ export default function App() {
                 );
             }
             return (
-              <div key={t.id} className="pane-page" hidden={t.id !== activeTab}>
+              <div key={t.id + t.kind} className="pane-page" hidden={t.id !== activeTab}>
                 {page}
               </div>
             );
@@ -2112,15 +2794,32 @@ export default function App() {
           initialTab={settingsTab}
           settings={settings}
           chatCount={chats.length}
-          baseContextSize={status.baseContextSize ?? status.contextSize}
-          maxContextSize={status.state === 'ready' ? status.maxContextSize : undefined}
-          boost={status.state === 'ready' ? status.boost : undefined}
+          baseContextSize={local.state === 'ready' ? (local.baseContextSize ?? local.contextSize) : 8192}
+          maxContextSize={local.state === 'ready' ? local.maxContextSize : undefined}
+          boost={local.state === 'ready' ? local.boost : undefined}
+          hasLocal={local.state !== 'setup'}
           onChange={changeSettings}
           onExport={exportChats}
+          onImport={importChats}
           onDeleteAll={deleteAllChats}
           hasMemory={facts.length > 0}
           onClearMemory={() => void clearMemory()}
           onRunSetup={() => setSetupOpen(true)}
+          onNight={() => {
+            setSettingsOpen(false);
+            setNightOpen(true);
+          }}
+          onCommand={setCommand}
+          onOpenSpending={
+            cloud?.connections.length
+              ? () => {
+                  setSettingsOpen(false);
+                  setSettingsTab('profile');
+                  if (space !== 'api') enterSpace('api', null);
+                  setView('spending');
+                }
+              : undefined
+          }
           onOpenVoiceModels={() => {
             setSettingsOpen(false);
             setSettingsTab('profile');
@@ -2131,6 +2830,15 @@ export default function App() {
             setSettingsOpen(false);
             setSettingsTab('profile');
           }}
+        />
+      )}</Presence>
+      <Presence when={nightOpen && night}>{(n) => (
+        <NightModal
+          night={n}
+          asks={settings.agent.mode === 'ask'}
+          onAuto={() => changeSettings({ ...settings, agent: { ...settings.agent, mode: 'auto' } })}
+          onDo={(q) => void doNight(q)}
+          onClose={() => setNightOpen(false)}
         />
       )}</Presence>
       <Presence when={searchOpen}>{() => <SearchModal recent={chats} onOpen={openChat} onClose={() => setSearchOpen(false)} />}</Presence>
@@ -2146,10 +2854,24 @@ export default function App() {
           onClose={() => setRenaming(null)}
         />
       )}</Presence>
+      <Presence when={command}>{(c) => (
+        <CommandModal
+          initial={c}
+          taken={[...COMMANDS, NEW_COMMAND, ...settings.commands].map((x) => x.name).filter((n) => n !== c.name)}
+          onSave={(next) => {
+            const list = settingsRef.current.commands;
+            updateSettings({ ...settingsRef.current, commands: c.name ? list.map((x) => (x.name === c.name ? next : x)) : [...list, next] });
+            setCommand(null);
+            // Из настроек видно в списке, из чата — нет
+            if (!settingsOpen && !c.name) showToast(`Готово: /${next.name}`);
+          }}
+          onClose={() => setCommand(null)}
+        />
+      )}</Presence>
       <Presence when={pendingFull}>{(next) => (
         <ConfirmModal
           title="Включить полный доступ?"
-          text="Модель будет сама выполнять любые команды и удалять файлы без вопросов. Спросит только то, что может навредить Windows. Включайте, если доверяете модели и следите за её работой."
+          text="Модель будет выполнять команды и удалять файлы без подтверждения. Спросит только о командах, опасных для Windows."
           confirmLabel="Включить"
           onConfirm={() => {
             updateSettings(next);
@@ -2161,10 +2883,23 @@ export default function App() {
       <Presence when={confirmUndo}>{(undoId) => (
         <ConfirmModal
           title="Откатить изменения?"
-          text="Файлы, которые модель создала, изменила, удалила или переименовала в этом ответе, вернутся как были. То, что сделали команды (например, npm install), не откатывается."
+          text="Файлы вернутся к состоянию до этого ответа. Результат команд, например npm install, не откатывается."
           confirmLabel="Откатить"
           onConfirm={() => undoAnswer(undoId)}
           onClose={() => setConfirmUndo(null)}
+        />
+      )}</Presence>
+      <Presence when={confirmRevert}>{(r) => (
+        <ConfirmModal
+          title={r.path ? 'Вернуть файл, как было?' : 'Откатить все изменения?'}
+          text={
+            r.path
+              ? `«${r.path}» станет таким, каким был до работы агента в этом чате. Ваши правки в нём после этого тоже пропадут.`
+              : 'Все файлы из списка станут такими, какими были до работы агента в этом чате. Ваши правки в них после этого тоже пропадут.'
+          }
+          confirmLabel={r.path ? 'Вернуть' : 'Откатить'}
+          onConfirm={() => void revertFiles(r.folder, r.path)}
+          onClose={() => setConfirmRevert(null)}
         />
       )}</Presence>
       <Presence when={confirmDelete}>{(ids) => (
@@ -2201,13 +2936,7 @@ export default function App() {
       <Presence when={lightbox}>{(lb) => <Lightbox src={lb.src} model={lb.model} onClose={() => setLightbox(null)} />}</Presence>
       <Presence when={dragging}>{() => <DropOverlay />}</Presence>
       <Tooltips />
-      <Presence when={toast}>{(text) => <Toast text={text} offset={collapsed ? 0 : sidebarWidth} />}</Presence>
-      {!connected && !updating && (
-        <div className="offline-banner" role="alert">
-          <I.Info size={16} />
-          Нет связи с Synapane. Если окно долго было закрыто — запустите ярлык Synapane заново.
-        </div>
-      )}
+      <Toasts notes={notes} offline={!connected && !updating} onClose={closeNote} />
     </div>
     </AgentContext.Provider>
     </ArtifactContext.Provider>

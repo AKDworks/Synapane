@@ -212,89 +212,168 @@ const CAFE = `${DOCS}\\Кофейня`;
 const DIPLOMA = `${DOCS}\\Диплом`;
 const BOT = `${DOCS}\\tg-bot`;
 
-export const REPLY_POMODORO: MockReply = {
+export const REPLY_MOON: MockReply = {
   reasoning:
-    'Нужен таймер помодоро: 25 минут работы, 5 минут отдыха, каждый четвёртый перерыв длинный. Сделаю кольцо прогресса на SVG, крупные цифры и счётчик циклов. Всё в одном файле, без библиотек.',
-  content: `Сделал таймер помодоро. Он уже открыт справа.
+    'Нужны большая Луна на выбранный день и месяц целиком. Картинок не беру: моря и кратеры нарисую на canvas, тень посчитаю от угла между Луной и Солнцем. Тогда страница работает без интернета и верна для любой даты.',
+  content: `Сделал календарь Луны. Он уже открыт справа.
 
 ${fence}html
 <!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
-<title>Помодоро</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Луна</title>
 <style>
-  :root { --work: #d97757; --rest: #6aa889; --bg: #1c1b19; --card: #262522; --text: #f0eee6; --muted: #9b998f; }
-  * { box-sizing: border-box; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg);
-         color: var(--text); font-family: system-ui, sans-serif; }
-  .card { width: 340px; padding: 32px 28px 28px; border-radius: 24px; background: var(--card); text-align: center;
-          box-shadow: 0 20px 60px rgba(0,0,0,.35); }
-  .tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: 12px; background: #1f1e1b; margin-bottom: 28px; }
-  .tabs button { border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; padding: 7px 14px;
-                 border-radius: 9px; cursor: pointer; }
-  .tabs button.on { background: #34322e; color: var(--text); }
-  .ring { position: relative; width: 240px; height: 240px; margin: 0 auto 28px; }
-  .ring svg { transform: rotate(-90deg); }
-  .ring circle { fill: none; stroke-width: 10; }
-  .track { stroke: #34322e; }
-  .bar { stroke: var(--accent, var(--work)); stroke-linecap: round; transition: stroke-dashoffset .4s linear; }
-  .time { position: absolute; inset: 0; display: grid; place-content: center; }
-  .time b { font-size: 58px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: 1px; }
-  .time span { color: var(--muted); font-size: 14px; margin-top: 4px; }
-  .row { display: flex; gap: 10px; justify-content: center; }
-  .row button { font: inherit; font-size: 15px; padding: 11px 26px; border-radius: 12px; border: 1px solid #3a3834;
-                background: #2e2d29; color: var(--text); cursor: pointer; }
-  .row button.main { background: var(--accent, var(--work)); border-color: transparent; color: #fff; min-width: 120px; }
-  .dots { display: flex; gap: 8px; justify-content: center; margin-top: 22px; }
-  .dots i { width: 9px; height: 9px; border-radius: 50%; background: #3a3834; }
-  .dots i.done { background: var(--accent, var(--work)); }
+  * { box-sizing: border-box; margin: 0; }
+  body { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+         padding: 18px 20px; color: #eceffa; font: 15px/1.4 system-ui, sans-serif; overflow-x: hidden;
+         background: radial-gradient(90% 60% at 50% 26%, #263256, #111830 55%, #080c19) fixed; }
+  #sky { position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; }
+  .halo { padding: 70px; margin: -60px -70px -66px; background: radial-gradient(closest-side, rgb(170 190 255 / var(--glow)) 56%, rgb(170 190 255 / calc(var(--glow) * .3)) 74%, transparent); }
+  #moon { display: block; width: min(300px, 38vh, 78vw); }
+  h1 { font: 400 34px/1.1 Georgia, serif; text-align: center; }
+  .date { color: #a9b4d6; text-align: center; margin-top: 6px; }
+  .facts { display: flex; gap: 34px; text-align: center; }
+  .facts b { display: block; font-size: 20px; font-weight: 500; }
+  .facts span { color: #8f9bc2; font-size: 13px; }
+  .month { width: min(430px, 100%); }
+  .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-weight: 500; }
+  .head button { width: 30px; height: 30px; border: 0; border-radius: 50%; background: none; color: #a9b4d6; font-size: 20px; cursor: pointer; }
+  .head button:hover { background: #ffffff14; }
+  .days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+  .days button { display: grid; justify-items: center; gap: 2px; padding: 5px 0 3px; border: 0; border-radius: 12px;
+                 background: none; color: #a9b4d6; font: 12px system-ui; cursor: pointer; transition: background .15s; }
+  .days button:hover { background: #ffffff0f; }
+  .days .on { background: #ffffff1f; color: #fff; }
+  .days .today { color: #ffd98a; }
 </style>
 </head>
 <body>
-<div class="card">
-  <div class="tabs">
-    <button class="on" data-mode="work">Работа</button>
-    <button data-mode="short">Перерыв</button>
-    <button data-mode="long">Длинный</button>
-  </div>
-  <div class="ring">
-    <svg width="240" height="240"><circle class="track" cx="120" cy="120" r="108"/><circle class="bar" id="bar" cx="120" cy="120" r="108"/></svg>
-    <div class="time"><b id="t">25:00</b><span id="label">Фокус</span></div>
-  </div>
-  <div class="row"><button class="main" id="go">Старт</button><button id="skip">Дальше</button></div>
-  <div class="dots" id="dots"><i class="done"></i><i class="done"></i><i></i><i></i></div>
+<canvas id="sky"></canvas>
+<div class="halo" id="halo"><canvas id="moon" width="660" height="660"></canvas></div>
+<div><h1 id="name"></h1><div class="date" id="date"></div></div>
+<div class="facts">
+  <div><b id="lit"></b><span>освещено</span></div>
+  <div><b id="full"></b><span>до полнолуния</span></div>
+  <div><b id="fresh"></b><span>до новолуния</span></div>
+</div>
+<div class="month">
+  <div class="head"><button id="prev">‹</button><span id="title"></span><button id="next">›</button></div>
+  <div class="days" id="days"></div>
 </div>
 <script>
-  const MODES = { work: [25, 'Фокус', '#d97757'], short: [5, 'Короткий отдых', '#6aa889'], long: [15, 'Длинный отдых', '#6a8fd9'] };
-  const C = 2 * Math.PI * 108, bar = document.getElementById('bar'), t = document.getElementById('t');
-  bar.style.strokeDasharray = C;
-  let mode = 'work', left = 25 * 60, total = left, timer = null, done = 2;
-  const fmt = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
-  const draw = () => { t.textContent = fmt(left); bar.style.strokeDashoffset = C * (1 - left / total);
-    document.querySelectorAll('#dots i').forEach((d, i) => d.classList.toggle('done', i < done)); };
-  const set = m => { mode = m; const [min, label, color] = MODES[m]; total = left = min * 60;
-    document.body.style.setProperty('--accent', color); document.getElementById('label').textContent = label;
-    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.mode === m)); stop(); draw(); };
-  const stop = () => { clearInterval(timer); timer = null; go.textContent = 'Старт'; };
-  const go = document.getElementById('go');
-  go.onclick = () => { if (timer) return stop(); go.textContent = 'Пауза';
-    timer = setInterval(() => { if (--left <= 0) next(); draw(); }, 1000); };
-  const next = () => { if (mode === 'work') { done = (done + 1) % 5; set(done === 4 ? 'long' : 'short'); } else set('work'); };
-  document.getElementById('skip').onclick = next;
-  document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => set(b.dataset.mode));
-  left = 18 * 60 + 42; draw();
+const $ = id => document.getElementById(id), rad = Math.PI / 180, sin = x => Math.sin(x * rad);
+const day = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+
+// Угол между Луной и Солнцем: 0 новолуние, 90 первая четверть, 180 полнолуние
+function angle(date) {
+  const d = date / 864e5 - 10957.5, m = 134.963 + 13.064993 * d, g = 357.529 + 0.98560028 * d, e = 297.85 + 12.190749 * d;
+  const moon = 218.316 + 13.176396 * d + 6.289 * sin(m) + 1.274 * sin(2 * e - m) + 0.658 * sin(2 * e) + 0.214 * sin(2 * m) - 0.186 * sin(g);
+  const sun = 280.459 + 0.98564736 * d + 1.915 * sin(g) + 0.02 * sin(2 * g);
+  return ((moon - sun) % 360 + 360) % 360;
+}
+const hits = (date, a) => { const from = (angle(date) - a + 540) % 360 - 180, to = (angle(day(date, 1)) - a + 540) % 360 - 180; return from <= 0 && to > 0 && to - from < 90; };
+const until = (date, a) => { let n = 0; while (!hits(day(date, n), a)) n++; return n; };
+const days = n => n ? n + ' ' + (n % 10 === 1 && n !== 11 ? 'день' : n % 10 > 1 && n % 10 < 5 && (n < 11 || n > 14) ? 'дня' : 'дней') : 'сегодня';
+function phase(date) {
+  const exact = ['Новолуние', 'Первая четверть', 'Полнолуние', 'Последняя четверть'].find((_, i) => hits(date, i * 90));
+  return exact || ['Растущий серп', 'Растущая Луна', 'Убывающая Луна', 'Убывающий серп'][Math.floor(angle(+date + 432e5) / 90)];
+}
+
+// Поверхность: шум, моря на своих местах и кратеры
+const N = 660, R = N / 2 - 3, map = [];
+const hash = (x, y, z) => { const h = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return h - Math.floor(h); };
+function noise(x, y, z) {
+  const X = Math.floor(x), Y = Math.floor(y), Z = Math.floor(z), s = t => t * t * (3 - 2 * t), a = s(x - X), b = s(y - Y), c = s(z - Z);
+  const mix = (p, q, t) => p + (q - p) * t, row = (j, k) => mix(hash(X, Y + j, Z + k), hash(X + 1, Y + j, Z + k), a);
+  return mix(mix(row(0, 0), row(1, 0), b), mix(row(0, 1), row(1, 1), b), c);
+}
+const fbm = (x, y, z, n) => { let v = 0, a = .5; while (n--) { v += a * noise(x, y, z); x *= 2.03; y *= 2.03; z *= 2.03; a *= .5; } return v; };
+// x, y, радиус, глубина цвета: Дождей, Ясности, Спокойствия, Кризисов, Изобилия, Нектара, Бурь, Влажности, Облаков, Холода
+const seas = [[-.27,.53,.31,1],[.27,.45,.2,1],[.45,.14,.25,1],[.8,.29,.11,1],[.72,-.08,.17,.9],[.55,-.26,.11,.8],[-.68,.22,.3,.95],[-.58,-.08,.26,.85],[-.6,-.4,.13,.95],[-.24,-.34,.24,.85],[-.02,.8,.14,.6],[-.3,.82,.12,.6],[.02,.1,.12,.5]];
+let seed = 7; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+const craters = [[-.14,-.68,.05,1],[-.33,.17,.045,.8],[-.61,.14,.026,.7],[-.66,.4,.022,.8],[.02,-.83,.09,0],[-.16,.78,.04,0]];
+for (let i = 0; i < 420; i++) { const a = rnd() * 6.283, r = Math.sqrt(rnd()) * .97, x = r * Math.cos(a), y = r * Math.sin(a);
+  if (y < .1 || rnd() < .35) craters.push([x, y, .008 + .045 * rnd() ** 4 + (y < -.3 ? .008 : 0), 0]); }
+
+const height = new Float32Array(N * N), tone = new Float32Array(N * N);
+for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+  const x = (i - N / 2) / R, y = (N / 2 - j) / R, q = x * x + y * y; if (q > 1.02) continue;
+  const z = Math.sqrt(Math.max(0, 1 - q)), w = fbm(x * 4 + 9, y * 4, z * 4, 4) - .47; let sea = 0;
+  for (const [a, b, r, k] of seas) { const d = Math.hypot(x - a, y - b) / r + w * 1.5; sea = Math.max(sea, k * Math.min(1, Math.max(0, (1.2 - d) / .5))); }
+  const grain = fbm(x * 13, y * 13, z * 13 + 5, 4);
+  height[j * N + i] = grain * (.05 - .035 * sea); tone[j * N + i] = .8 + (grain - .47) * .42 - sea * (.4 - w * .25);
+}
+for (const [x, y, r, rays] of craters) {
+  const z = Math.sqrt(1 - x * x - y * y), reach = rays ? .62 : r * 1.7, i0 = N / 2 + x * R, j0 = N / 2 - y * R, s = reach * R;
+  for (let j = Math.max(0, j0 - s | 0); j < Math.min(N, j0 + s); j++) for (let i = Math.max(0, i0 - s | 0); i < Math.min(N, i0 + s); i++) {
+    const X = (i - N / 2) / R, Y = (N / 2 - j) / R, q = X * X + Y * Y; if (q > 1) continue;
+    const d = Math.hypot(X - x, Y - y, Math.sqrt(1 - q) - z) / r, k = j * N + i;
+    if (d < 1.7) height[k] += r * (d < 1 ? .5 * d * d - .38 : .12 * (1.7 - d) / .7);
+    if (rays) { const a = Math.atan2(Y - y, X - x), beam = Math.max(0, noise(Math.cos(a) * 7 + 3, Math.sin(a) * 7, x * 9) - .5) * 2;
+      tone[k] += rays * (d < 1.6 ? .16 : beam * .34 * Math.exp(-(d - 1) * r / .2)); }
+  }
+}
+for (let j = 1; j < N - 1; j++) for (let i = 1; i < N - 1; i++) {
+  const x = (i + .5 - N / 2) / R, y = (N / 2 - j - .5) / R, q = x * x + y * y; if (q >= 1) continue;
+  const k = j * N + i, z = Math.sqrt(1 - q), f = R * Math.min(.5, z * z * 1.4), dx = (height[k + 1] - height[k - 1]) * f, dy = (height[k - N] - height[k + N]) * f;
+  const a = x - dx, b = y - dy, l = Math.hypot(a, b, z); map.push([k * 4, a / l, z / l, z, tone[k], Math.min(1, (1 - Math.sqrt(q)) * R / 1.6)]);
+}
+const ctx = $('moon').getContext('2d');
+function paint(a) {
+  const img = ctx.createImageData(N, N), px = img.data, lx = sin(a), lz = -Math.cos(a * rad);
+  for (const [k, nx, nz, z, t, edge] of map) {
+    const l = Math.max(0, nx * lx + nz * lz), v = Math.min(1, 1.9 * l / (l + z * .75 + .22)) * t, glow = .035 * t;
+    px[k] = 255 * (v * 1.02 + glow * .7); px[k + 1] = 255 * (v * .985 + glow * .9); px[k + 2] = 255 * (v * .91 + glow * 1.5); px[k + 3] = 255 * edge;
+  }
+  ctx.putImageData(img, 0, 0);
+  $('halo').style.setProperty('--glow', .1 + .14 * (1 - Math.cos(a * rad)));
+}
+
+function mini(a) {
+  const c = document.createElement('canvas'), x = c.getContext('2d'); c.width = c.height = 52; c.style.width = '25px';
+  x.fillStyle = '#ffffff1c'; x.beginPath(); x.arc(26, 26, 22, 0, 7); x.fill();
+  const right = a < 180, w = 22 * Math.cos(a * rad); x.fillStyle = '#f1ead8'; x.beginPath();
+  x.arc(26, 26, 22, -Math.PI / 2, Math.PI / 2, !right);
+  x.ellipse(26, 26, Math.abs(w), 22, 0, Math.PI / 2, -Math.PI / 2, right ? w > 0 : w < 0); x.fill(); return c;
+}
+
+const today = day(new Date(), 0); let picked = today, shown = null;
+function draw(date) {
+  const from = shown === null ? angle(+date + 432e5) : shown, to = angle(+date + 432e5), turn = (to - from + 540) % 360 - 180, t0 = performance.now();
+  picked = date; shown = to;
+  (function step(t) { const p = Math.min(1, Math.max(0, (t - t0) / 500)); paint(from + turn * (1 - (1 - p) ** 3)); if (p < 1 && turn) requestAnimationFrame(step); })(t0);
+  $('name').textContent = phase(date); $('lit').textContent = Math.round((1 - Math.cos(to * rad)) * 50) + ' %';
+  $('date').textContent = date.toLocaleDateString('ru', { day: 'numeric', month: 'long', weekday: 'long' });
+  $('full').textContent = days(until(date, 180)); $('fresh').textContent = days(until(date, 0));
+  const y = date.getFullYear(), m = date.getMonth(), first = new Date(y, m, 1);
+  $('title').textContent = first.toLocaleDateString('ru', { month: 'long' }).replace(/^./, c => c.toUpperCase()) + ' ' + y;
+  $('days').replaceChildren(...Array.from({ length: new Date(y, m + 1, 0).getDate() }, (_, i) => {
+    const d = new Date(y, m, i + 1), b = document.createElement('button'); b.append(mini(angle(+d + 432e5)), String(i + 1));
+    if (!i) b.style.gridColumn = (first.getDay() + 6) % 7 + 1;
+    b.className = (+d === +date ? 'on ' : '') + (+d === +today ? 'today' : ''); b.onclick = () => draw(d); return b;
+  }));
+}
+$('prev').onclick = () => draw(new Date(picked.getFullYear(), picked.getMonth() - 1, 1));
+$('next').onclick = () => draw(new Date(picked.getFullYear(), picked.getMonth() + 1, 1));
+
+const sky = $('sky').getContext('2d');
+(onresize = () => {
+  const w = $('sky').width = innerWidth * 2, h = $('sky').height = innerHeight * 2; seed = 11;
+  for (let i = 0; i < 170; i++) { sky.globalAlpha = .15 + rnd() * .6; sky.fillStyle = rnd() < .2 ? '#ffe2b8' : '#dfe6ff'; sky.beginPath(); sky.arc(rnd() * w, rnd() * h, .6 + rnd() ** 3 * 2.4, 0, 7); sky.fill(); }
+})();
+draw(today);
 </script>
 </body>
 </html>
 ${fence}
 
-Как устроен:
-- **Работа, перерыв, длинный перерыв.** 25, 5 и 15 минут, каждый четвёртый перерыв длинный.
-- **Кольцо** показывает, сколько осталось, и меняет цвет вместе с режимом.
-- **Точки внизу** считают завершённые циклы.
+- **Луна** нарисована кодом: моря и крупные кратеры на своих местах, тень считается для каждой даты.
+- **Календарь** показывает весь месяц. Нажмите на день, и Луна повернётся к нему.
+- **Стрелки** листают месяцы, можно заглянуть на годы вперёд.
 
-Могу добавить звук в конце отрезка или настройку длительности.`,
+Могу добавить восход и заход Луны для вашего города.`,
 };
 
 /** Лендинг кофейни: агент пишет его в рабочую папку, он же открывается в просмотре. */
@@ -309,57 +388,141 @@ const CAFE_HTML = `<!doctype html>
 <body>
   <header class="hero">
     <nav><span class="logo">зерно</span><a href="#menu">Меню</a><a href="#visit">Как добраться</a></nav>
-    <h1>Кофе, который<br>обжариваем сами</h1>
-    <p>Свежая обжарка каждую пятницу. Зерно из Эфиопии, Колумбии и Бразилии.</p>
-    <a class="cta" href="#menu">Смотреть меню</a>
+
+    <svg class="scene" viewBox="-250 -250 500 500" aria-hidden="true">
+      <defs>
+        <radialGradient id="plate" cx="38%" cy="32%"><stop offset="0" stop-color="#fffaf2"/><stop offset=".7" stop-color="#eee0ce"/><stop offset="1" stop-color="#cdb89f"/></radialGradient>
+        <radialGradient id="crema"><stop offset="0" stop-color="#b87339"/><stop offset=".7" stop-color="#a4612b"/><stop offset=".9" stop-color="#8a4c1f"/><stop offset="1" stop-color="#5c3012"/></radialGradient>
+        <linearGradient id="cup" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fffdf9"/><stop offset="1" stop-color="#e6d7c4"/></linearGradient>
+        <radialGradient id="milk" cx="42%" cy="34%" r="75%"><stop offset="0" stop-color="#fffaf0"/><stop offset=".75" stop-color="#f8e8cf"/><stop offset="1" stop-color="#ecd0a8"/></radialGradient>
+        <linearGradient id="roast" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a0683c"/><stop offset="1" stop-color="#40210f"/></linearGradient>
+        <g id="bean"><ellipse rx="19" ry="13" fill="url(#roast)"/><path d="M-18 1C-8-7-3 7 5 1S13-5 18-2" fill="none" stroke="#28130a" stroke-width="2.6" stroke-linecap="round"/><path d="M-11-8Q-3-11 6-9" fill="none" stroke="#d9a271" stroke-opacity=".5" stroke-width="2" stroke-linecap="round"/></g>
+      </defs>
+      <circle r="190" fill="url(#plate)"/>
+      <circle r="176" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="3"/>
+      <circle r="142" fill="#d9c6ae" opacity=".55"/>
+      <circle cy="-1" r="139" fill="#f3e8da"/>
+      <circle cx="12" cy="17" r="121" fill="#4b2f1b" opacity=".45" class="soft"/>
+      <path d="M86 90 131 135" stroke="#d3bfa6" stroke-width="31" stroke-linecap="round"/>
+      <path d="M86 86 131 131" stroke="#fffaf2" stroke-width="25" stroke-linecap="round"/>
+      <circle r="120" fill="url(#cup)"/>
+      <circle r="109" fill="#8f6f53"/>
+      <circle cy="3" r="106" fill="url(#crema)"/>
+      <g transform="translate(1 4) rotate(-18)">
+        <path d="M0 62C-20 40-66 20-66-16-66-42-46-56-27-56-12-56-3-47 0-36 3-47 12-56 27-56 46-56 66-42 66-16 66 20 20 40 0 62Z" fill="#7d4218" opacity=".45" class="blur"/>
+        <path d="M0 58C-20 37-62 18-62-16-62-40-44-53-26-53-12-53-3-45 0-34 3-45 12-53 26-53 44-53 62-40 62-16 62 18 20 37 0 58Z" fill="url(#milk)"/>
+      </g>
+      <path d="M-86-44A97 97 0 0 1-30-91" fill="none" stroke="#fff" stroke-opacity=".3" stroke-width="6" stroke-linecap="round"/>
+      <g class="beans">
+        <use href="#bean" transform="translate(-206 138) rotate(28)"/><use href="#bean" transform="translate(-164 186) rotate(-40)"/>
+        <use href="#bean" transform="translate(-222 186) rotate(80) scale(.92)"/><use href="#bean" transform="translate(-112 216) rotate(12) scale(.95)"/>
+        <use href="#bean" transform="translate(-196 -146) rotate(-22) scale(.9)"/><use href="#bean" transform="translate(-150 122) rotate(64) scale(.9)"/>
+      </g>
+    </svg>
+
+    <div class="intro">
+      <h1>Кофе, который обжариваем <em>сами</em></h1>
+      <p>Каждую пятницу, небольшими партиями. Зерно из Эфиопии, Колумбии и Бразилии.</p>
+      <a class="cta" href="#menu">Смотреть меню</a>
+    </div>
   </header>
+
   <main>
     <section id="menu">
       <h2>Меню</h2>
-      <div class="grid">
-        <article><h3>Эспрессо</h3><p>Плотный, с нотами шоколада</p><b>150 ₽</b></article>
-        <article><h3>Капучино</h3><p>Молоко 3,2% или овсяное</p><b>220 ₽</b></article>
-        <article><h3>Раф лавандовый</h3><p>Сливки, ваниль, лаванда</p><b>280 ₽</b></article>
-        <article><h3>Фильтр дня</h3><p>Спросите бариста о сорте</p><b>190 ₽</b></article>
+      <div class="drinks">
+        <article><i class="cup small" style="--mix: #4a2814 0 58%, #b9793f 0 70%"></i><div><h3>Эспрессо</h3><p>Плотный, с нотами шоколада</p></div><b>150 ₽</b></article>
+        <article><i class="cup" style="--mix: #4a2814 0 28%, #d9b48c 0 62%, #fffaf0 0 88%"></i><div><h3>Капучино</h3><p>Молоко и густая пенка</p></div><b>220 ₽</b></article>
+        <article><i class="cup" style="--mix: #4a2814 0 22%, #e6cba6 0 80%, #fffaf0 0 88%"></i><div><h3>Флэт уайт</h3><p>Двойной эспрессо, мало пены</p></div><b>240 ₽</b></article>
+        <article><i class="cup" style="--mix: #c79a6b 0 70%, #cdb7dc 0 76%, #fffaf0 0 88%"></i><div><h3>Раф лаванда</h3><p>Сливки, ваниль, лаванда</p></div><b>280 ₽</b></article>
       </div>
     </section>
+
+    <section class="roast">
+      <h2>Обжарили в эту пятницу</h2>
+      <ul>
+        <li><b>Эфиопия Иргачефф</b><span>жасмин, бергамот, персик</span></li>
+        <li><b>Колумбия Уила</b><span>карамель, красное яблоко</span></li>
+        <li><b>Бразилия Серрадо</b><span>фундук, молочный шоколад</span></li>
+      </ul>
+    </section>
+
     <section id="visit" class="visit">
-      <div><h2>Как добраться</h2><p>ул. Садовая, 12 · 3 минуты от метро</p></div>
+      <div><h2>Как добраться</h2><p>ул. Садовая, 12<br>3 минуты от метро</p></div>
       <div><h2>Часы работы</h2><p>Пн–Пт 8:00–21:00<br>Сб–Вс 9:00–22:00</p></div>
     </section>
   </main>
-  <footer>© Кофейня «Зерно»</footer>
+  <footer>Кофейня «Зерно»</footer>
 </body>
 </html>
 `;
-const CAFE_CSS = `:root { --bean: #3b2a20; --cream: #f6efe6; --accent: #c8763f; }
+const CAFE_CSS = `:root { --bean: #3b2a20; --cream: #f6efe6; --accent: #c8763f; --soft: #8a7565; --serif: Georgia, 'Times New Roman', serif; }
 * { box-sizing: border-box; }
-body { margin: 0; font-family: system-ui, sans-serif; color: var(--bean); background: var(--cream); }
-.hero { padding: 28px 40px 72px; color: #fff; background: radial-gradient(circle at 80% 20%, #6d4a33, var(--bean) 70%); }
-nav { display: flex; gap: 24px; align-items: center; margin-bottom: 64px; }
-nav a { color: #e8d9c8; text-decoration: none; font-size: 15px; }
-.logo { font-weight: 800; font-size: 22px; letter-spacing: 1px; margin-right: auto; }
-h1 { font-size: 46px; line-height: 1.1; margin: 0 0 16px; }
-.hero p { max-width: 440px; color: #e8d9c8; font-size: 17px; line-height: 1.5; }
-.cta { display: inline-block; margin-top: 20px; padding: 13px 26px; border-radius: 999px; background: var(--accent);
-       color: #fff; text-decoration: none; font-weight: 600; }
-main { max-width: 880px; margin: 0 auto; padding: 48px 40px; }
-h2 { font-size: 26px; margin: 0 0 20px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; }
-article { padding: 20px; border-radius: 16px; background: #fff; box-shadow: 0 6px 20px rgba(59, 42, 32, .08); }
-article h3 { margin: 0 0 6px; font-size: 17px; }
-article p { margin: 0 0 14px; color: #8a7565; font-size: 14px; }
-article b { color: var(--accent); font-size: 18px; }
-.visit { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 48px; padding: 28px;
-         border-radius: 20px; background: #efe3d4; }
-.visit h2 { font-size: 19px; margin-bottom: 8px; }
-.visit p { margin: 0; line-height: 1.6; }
-footer { padding: 28px; text-align: center; color: #a08c7c; font-size: 14px; }
+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--bean); background: var(--cream); }
+h1, h2, h3, p, ul { margin: 0; padding: 0; }
+h2 { font: 400 30px/1.2 var(--serif); }
+
+.hero { position: relative; overflow: hidden; min-height: 470px; padding: 26px 40px 44px; color: #fff;
+        background: radial-gradient(circle at 82% 46%, #7a5339, var(--bean) 70%); }
+nav { position: relative; z-index: 1; display: flex; gap: 26px; align-items: center; }
+nav a { color: #eadccb; text-decoration: none; font-size: 15px; }
+nav a:hover { color: #fff; }
+.logo { margin-right: auto; font: 700 25px var(--serif); }
+
+.scene { position: absolute; top: 50%; right: max(-140px, calc(50% - 560px)); width: 480px; transform: translateY(-46%);
+         filter: drop-shadow(0 26px 34px rgba(20, 10, 4, .5)); }
+.soft { filter: blur(11px); }
+.blur { filter: blur(3px); }
+.beans { filter: drop-shadow(0 5px 5px rgba(20, 10, 4, .45)); }
+
+.intro { position: relative; z-index: 1; width: 280px; margin-top: 48px; }
+h1 { font: 400 42px/1.1 var(--serif); }
+h1 em { color: #f0b07c; }
+.intro p { max-width: 230px; margin: 18px 0 26px; color: #ecdfd0; }
+.cta { display: inline-block; padding: 13px 26px; border-radius: 999px; background: var(--accent); color: #fff;
+       font-weight: 600; text-decoration: none; }
+.cta:hover { background: #d98a53; }
+
+main { display: grid; gap: 52px; max-width: 1040px; margin: 0 auto; padding: 34px 40px 52px; }
+.drinks { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; margin-top: 18px; }
+article { display: flex; gap: 14px; align-items: center; padding: 14px 16px 14px 14px; border-radius: 18px; background: #fff;
+          box-shadow: 0 6px 20px rgba(59, 42, 32, .07); }
+article div { flex: 1; }
+article h3 { font-size: 16px; line-height: 1.3; }
+article p { color: var(--soft); font-size: 13px; line-height: 1.35; }
+article b { color: var(--accent); white-space: nowrap; }
+
+.cup { flex: none; width: 38px; height: 50px; border: 2px solid #e3d5c4; border-top: 0; border-radius: 3px 3px 13px 13px;
+       background: linear-gradient(to top, var(--mix), transparent 0) padding-box; }
+.cup.small { height: 34px; margin-top: 16px; border-radius: 3px 3px 11px 11px; }
+
+.roast ul { display: grid; margin-top: 14px; list-style: none; }
+.roast li { display: flex; justify-content: space-between; gap: 20px; padding: 14px 0; border-bottom: 1px solid #e2d3c1; }
+.roast span { color: var(--soft); text-align: right; }
+
+.visit { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 28px; border-radius: 22px; background: #ebddcb; }
+.visit h2 { font-size: 22px; margin-bottom: 8px; }
+footer { padding: 0 0 32px; text-align: center; color: #a08c7c; font-size: 14px; }
+
+@media (max-width: 520px) {
+  .hero, main { padding-left: 22px; padding-right: 22px; }
+  .scene { top: auto; bottom: -190px; right: -120px; transform: none; }
+  .hero { padding-bottom: 230px; }
+}
 `;
+/** Правки второго ответа: шапка темнее, кнопка и прокрутка плавные. */
+const CAFE_EDITS = [
+  ['#7a5339, var(--bean) 70%', '#64432d, #2c1e16 70%'],
+  ['font-weight: 600; text-decoration: none; }', 'font-weight: 600; text-decoration: none; transition: background .2s; }'],
+  ['body { margin: 0;', 'html { scroll-behavior: smooth; }\nbody { margin: 0;'],
+];
+
+/** Каким всё было до ответов агента: id ответа → файлы (без prev — файла не было). */
+export const SEED_UNDO: Record<string, { folder: string; path: string; prev: string | undefined }[]> = {};
 
 /** Файлы рабочих папок проектов: заглушка показывает их в просмотре сайта. */
 export const SEED_FILES: Record<string, Record<string, string>> = {
-  [CAFE]: { 'index.html': CAFE_HTML, 'style.css': CAFE_CSS },
+  [CAFE]: { 'index.html': CAFE_HTML, 'style.css': CAFE_EDITS.reduce((css, [a, b]) => css.replace(a, b), CAFE_CSS) },
 };
 
 const call = (id: string, name: string, args: object, info: object, output: string) => ({
@@ -527,16 +690,22 @@ const SOCIAL_REPLY = `Вот три поста для запуска осенн�
 
 Для каждого поста подойдёт фото крупным планом на тёмном фоне. Могу подобрать хештеги или сделать версии короче для сторис.`;
 
-const assistant = (id: string, content: string, reasoning: string, t: number, extra: object = {}) => ({
+const assistant = (id: string, content: string, reasoning: string, t: number, extra: object = {}) => {
+  const tokens = Math.round((content.length + reasoning.length) / 3.1);
+  // Скорость и время у каждого ответа свои, как у Qwen4 35B на RTX 4070
+  const tokensPerSecond = 33 + (content.length % 83) / 10;
+  const reasoningMs = 1800 + (content.length % 3000);
+  return {
   id,
   role: 'assistant' as const,
   content,
   reasoning,
-  reasoningMs: 1800 + (content.length % 3000),
-  stats: { tokens: Math.round(content.length / 3.4), tokensPerSecond: 48.6 },
+  reasoningMs,
+  stats: { tokens, tokensPerSecond, durationMs: Math.round((tokens / tokensPerSecond) * 1000) + reasoningMs },
   createdAt: t,
   ...extra,
-});
+  };
+};
 const user = (id: string, content: string, t: number) => ({ id, role: 'user' as const, content, createdAt: t });
 
 export const SEED_PROJECTS: Project[] = [
@@ -588,10 +757,10 @@ export const SEED_CHATS: StoredChat[] = [
         'm2',
         `Готово, сайт из двух файлов:
 
-- **index.html**: первый экран с призывом, меню из четырёх позиций, блок с адресом и часами работы.
+- **index.html**: первый экран с чашкой, меню с ценами, сорта недели, адрес и часы работы.
 - **style.css**: тёплая кофейная палитра, карточки меню перестраиваются под ширину экрана.
 
-Страница уже открыта справа. Если пришлёте фотографии зала, добавлю галерею.`,
+Чашка и напитки нарисованы кодом. Если пришлёте фотографии зала, добавлю галерею.`,
         'Папка почти пустая, значит делаю с нуля. Нужны три блока: первый экран, меню, контакты. Стили отдельным файлом, как просили.',
         now - 38 * M,
         {
@@ -623,17 +792,14 @@ export const SEED_CHATS: StoredChat[] = [
             {
               content: 'Посмотрю текущие стили и разметку.',
               calls: [
-                call('d1', 'read_file', { path: 'style.css' }, { lines: 540, from: 1, to: 300 }, 'style.css — строки 1–300 из 540'),
-                call('d2', 'read_file', { path: 'style.css', offset: 301 }, { lines: 540, from: 301, to: 540 }, 'style.css — строки 301–540 из 540'),
-                call('d3', 'read_file', { path: 'script.js' }, { lines: 160 }, 'script.js (160 строк)'),
+                call('d1', 'read_file', { path: 'style.css' }, { lines: lines(CAFE_CSS) }, CAFE_CSS),
+                call('d2', 'read_file', { path: 'index.html' }, { lines: lines(CAFE_HTML) }, CAFE_HTML),
               ],
             },
             {
               content: '',
               calls: [
-                call('d4', 'edit_file', { path: 'style.css', old_text: 'var(--bean) 70%', new_text: '#1c130d 70%' }, { replaced: 1 }, 'Изменил style.css'),
-                call('d5', 'edit_file', { path: 'script.js', old_text: "behavior: 'auto'", new_text: "behavior: 'smooth'" }, { replaced: 1 }, 'Изменил script.js'),
-                call('d6', 'edit_file', { path: 'style.css', old_text: '.cta {', new_text: '.cta {\n  transition: background .2s;' }, { replaced: 1 }, 'Изменил style.css'),
+                ...CAFE_EDITS.map(([old_text, new_text], i) => call('d' + (i + 3), 'edit_file', { path: 'style.css', old_text, new_text }, { replaced: 1 }, 'Изменил style.css')),
               ],
             },
           ],
@@ -769,14 +935,14 @@ export const SEED_CHATS: StoredChat[] = [
   },
   // ---- Чаты без проекта ----
   {
-    id: 'seed-pomodoro',
-    title: 'Таймер помодоро',
+    id: 'seed-moon',
+    title: 'Календарь фаз Луны',
     titleSource: 'auto',
     createdAt: now - 12 * M,
     updatedAt: now - 12 * M,
     messages: [
-      user('m1', 'Сделай таймер помодоро с кольцом прогресса', now - 12 * M),
-      assistant('m2', REPLY_POMODORO.content, REPLY_POMODORO.reasoning, now - 12 * M),
+      user('m1', 'Сделай календарь фаз Луны: большая Луна на выбранный день, а под ней весь месяц', now - 12 * M),
+      assistant('m2', REPLY_MOON.content, REPLY_MOON.reasoning, now - 12 * M),
     ],
   },
   {
@@ -832,6 +998,81 @@ export const SEED_CHATS: StoredChat[] = [
     messages: [
       user('m1', 'Помоги составить план изучения английского на три месяца', now - 12 * D),
       assistant('m2', REPLIES_GENERAL[2].content, REPLIES_GENERAL[2].reasoning, now - 12 * D),
+    ],
+  },
+];
+
+const PARSER_REPLY = `Час уходит на ожидание: пока сайт отвечает, парсер стоит. Запросы можно держать в воздухе сразу по несколько, а частоту ограничить, чтобы сайт не посчитал это атакой.
+
+\`\`\`python
+import asyncio
+import random
+
+import aiohttp
+
+LIMIT = asyncio.Semaphore(8)
+
+
+async def fetch(session, url, tries=4):
+    for attempt in range(tries):
+        async with LIMIT:
+            async with session.get(url) as r:
+                if r.status == 200:
+                    return await r.text()
+        # 429 и 503: ждём дольше с каждой попыткой
+        await asyncio.sleep(2 ** attempt + random.random())
+    return None
+
+
+async def main(urls):
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        return await asyncio.gather(*(fetch(session, u) for u in urls))
+\`\`\`
+
+| Запросов сразу | 4000 страниц | Риск блокировки |
+| --- | --- | --- |
+| 1 | около часа | нет |
+| 8 | 7–8 минут | низкий |
+| 32 | около 2 минут | высокий |
+
+Начните с восьми. Если в журнале появятся ответы 429, уменьшите до четырёх. Страницы, которые не менялись, лучше не скачивать повторно: сохраните заголовок \`ETag\` и отправляйте его в \`If-None-Match\`.`;
+
+const LETTER_REPLY = `**Тема:** Задержка поставки по договору № 118
+
+Здравствуйте, Андрей Викторович!
+
+По договору № 118 партия зерна должна была прийти 18 декабря. Сегодня она ещё не отгружена, а запаса на складе хватит на четыре дня.
+
+Прошу до конца дня сообщить точную дату отгрузки. Если её нет, предлагаю отправить 60 кг сейчас, а остаток до 10 января: так мы не остановим работу, а вы сохраните заказ целиком.
+
+С уважением,
+Марина Орлова
+
+В письме есть срок, последствия и готовый выход, поэтому на него проще ответить сразу. Если нужен более жёсткий вариант, добавлю пункт договора о неустойке.`;
+
+/** Чаты режима «API»: добавляются с ?cloud. */
+export const SEED_CLOUD_CHATS: StoredChat[] = [
+  {
+    id: 'api-parser',
+    title: 'Ускорение парсера цен',
+    titleSource: 'auto',
+    createdAt: now - 3 * H,
+    updatedAt: now - 3 * H,
+    messages: [
+      user('m1', 'Парсер обходит 4000 страниц по одной, уходит час. Как ускорить, чтобы сайт не заблокировал?', now - 3 * H),
+      assistant('m2', PARSER_REPLY, 'Узкое место в ожидании сети, значит нужна асинхронность. Важно ограничить число запросов и повторять при 429.', now - 3 * H),
+    ],
+  },
+  {
+    id: 'api-letter',
+    title: 'Письмо поставщику о задержке',
+    titleSource: 'auto',
+    createdAt: now - D - 4 * H,
+    updatedAt: now - D - 4 * H,
+    messages: [
+      user('m1', 'Напиши письмо поставщику: зерно должно было прийти 18 декабря, его нет, запаса на 4 дня. Вежливо, но твёрдо.', now - D - 4 * H),
+      assistant('m2', LETTER_REPLY, 'Нужны факты, срок ответа и предложение частичной отгрузки. Без угроз, но с последствиями.', now - D - 4 * H),
     ],
   },
 ];

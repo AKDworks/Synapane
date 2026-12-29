@@ -64,12 +64,14 @@ const sizesCache = new Map<string, ModelSizes | null>();
 export interface ModelSizes {
   experts: number;
   rest: number;
+  /** Таблица Qwen4: читается с диска по нескольку строк, памяти не занимает. */
+  table: number;
 }
 
 /** Размеры частей модели по списку тензоров; модель из нескольких файлов складываем. null — не удалось прочитать. */
 export function ggufSizes(model: string): ModelSizes | null {
   if (sizesCache.has(model)) return sizesCache.get(model)!;
-  let result: ModelSizes | null = { experts: 0, rest: 0 };
+  let result: ModelSizes | null = { experts: 0, rest: 0, table: 0 };
   try {
     const parts = Number(/-00001-of-(\d{5})\.gguf$/i.exec(model)?.[1] ?? 1);
     for (let i = 1; i <= parts; i++) {
@@ -83,7 +85,8 @@ export function ggufSizes(model: string): ModelSizes | null {
       if (!tensors) throw new Error('не gguf');
       for (const t of tensors) {
         if (/_exps\b/.test(t.name)) result.experts += t.bytes / 1048576;
-        else if (!t.name.startsWith('per_layer_token_embd')) result.rest += t.bytes / 1048576;
+        else if (t.name.startsWith('per_layer_token_embd')) result.table += t.bytes / 1048576;
+        else result.rest += t.bytes / 1048576;
       }
     }
   } catch {

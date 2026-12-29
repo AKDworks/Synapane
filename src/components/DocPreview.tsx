@@ -194,7 +194,7 @@ const colName = (i: number) => {
   return s;
 };
 
-function Sheets({ args }: { args: Record<string, unknown> }) {
+export function Sheets({ args }: { args: Record<string, unknown> }) {
   const sheets = arr(args.sheets) as Record<string, unknown>[];
   const [cur, setCur] = useState(0);
   const rows = grid(sheets[cur]?.rows);
@@ -218,7 +218,7 @@ function Sheets({ args }: { args: Record<string, unknown> }) {
                 {Array.from({ length: cols }, (_, j) => {
                   const v = r[j] ?? '';
                   const formula = v.startsWith('=');
-                  const num = !formula && /^-?\d[\d\s]*([.,]\d+)?$/.test(v.trim());
+                  const num = !formula && /^-?\d[\d\s]*([.,]\d+)?%?$/.test(v.trim());
                   return (
                     <td key={j} className={(formula ? 'formula' : '') + (num ? ' num' : '')}>
                       {v}
@@ -260,17 +260,17 @@ export function DocPreviewView({
         right={
           <>
             <button className="btn small tool-open" onClick={() => onOpenFile(false)}>
-              <I.External size={13} />
+              <I.External size={14} />
               Открыть в программе
             </button>
             {doc.tool === 'make_presentation' && (
               <button className="btn small tool-open" onClick={() => setShow(true)}>
-                <I.Eye size={13} />
+                <I.Eye size={14} />
                 Показ
               </button>
             )}
-            <button className="icon-btn small" aria-label="Показать в папке" data-tip="" onClick={() => onOpenFile(true)}>
-              <I.Folder size={15} />
+            <button className="icon-btn small" aria-label="Показать в Проводнике" data-tip="" onClick={() => onOpenFile(true)}>
+              <I.Folder size={16} />
             </button>
           </>
         }

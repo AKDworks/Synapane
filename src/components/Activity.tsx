@@ -42,10 +42,10 @@ export function ChatActions({
   return (
     <div className="chat-actions" ref={ref}>
       <button className={'icon-btn small' + (open ? ' on' : '')} aria-label="Результаты" data-tip="" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        <I.ListFiles size={17} />
+        <I.ListFiles size={18} />
       </button>
       <button className={'icon-btn small' + (panelOpen ? ' on' : '')} aria-label={panelOpen ? 'Скрыть боковую панель' : 'Показать боковую панель'} data-tip="" onClick={onTogglePanel}>
-        <I.PanelRight size={17} />
+        <I.PanelRight size={18} />
       </button>
       <Presence when={open}>{() => (
         <div className="menu activity-menu">
@@ -58,7 +58,7 @@ export function ChatActions({
                   onRevealFolder();
                 }}
               >
-                <I.WorkFolder size={15} />
+                <I.WorkFolder size={16} />
                 <span className="activity-name">{folder.name}</span>
                 <span className="activity-meta">в Проводнике</span>
               </button>

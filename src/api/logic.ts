@@ -4,8 +4,8 @@
  */
 import type { ChatSummary, Project, ProjectSummary, SearchResult, StoredChat } from './types.ts';
 
-export function chatSummary({ id, title, updatedAt, projectId, folder, memoryOff, contextScale, pinned, kind }: StoredChat): ChatSummary {
-  return { id, title, updatedAt, projectId, ...(folder ? { folder } : {}), ...(memoryOff ? { memoryOff } : {}), ...(contextScale ? { contextScale } : {}), ...(pinned ? { pinned } : {}), ...(kind ? { kind } : {}) };
+export function chatSummary({ id, title, updatedAt, space, projectId, folder, memoryOff, contextScale, pinned, kind }: StoredChat): ChatSummary {
+  return { id, title, updatedAt, ...(space ? { space } : {}), projectId, ...(folder ? { folder } : {}), ...(memoryOff ? { memoryOff } : {}), ...(contextScale ? { contextScale } : {}), ...(pinned ? { pinned } : {}), ...(kind ? { kind } : {}) };
 }
 
 export function listChatSummaries(chats: Iterable<StoredChat>): ChatSummary[] {
@@ -37,11 +37,11 @@ export function searchChats(chats: Iterable<StoredChat>, query: string): SearchR
 export function listProjectSummaries(projects: Iterable<Project>, chats: Iterable<StoredChat>): ProjectSummary[] {
   const all = [...chats];
   return [...projects]
-    .map(({ id, name, description, folder, updatedAt }) => {
+    .map(({ id, name, description, folder, spaces, updatedAt }) => {
       const own = all.filter((c) => c.projectId === id);
       // Проект «обновлён», когда в нём кто-то писал
       const last = Math.max(updatedAt, ...own.map((c) => c.updatedAt));
-      return { id, name, description, ...(folder ? { folder } : {}), chatCount: own.length, updatedAt: last };
+      return { id, name, description, ...(folder ? { folder } : {}), ...(spaces ? { spaces } : {}), chatCount: own.length, updatedAt: last };
     })
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }

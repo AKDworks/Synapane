@@ -10,6 +10,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { ModelStatus } from '../src/api/types.ts';
 import { ggufCaps, ggufContextLength, ggufSizes } from './gguf.ts';
+import { whyNoStart } from './download.ts';
 import { engineSuits, gpuMemory, gpuSummary, windowsCounters } from './gpu.ts';
 
 export interface LlamaConfig {
@@ -35,6 +36,8 @@ const ON_GPU_MIN = 300;
 /** Запас для ускорения, МБ: видеопамять на контекст и зрение; оперативная — на сам llama-server (около 2 ГБ) и компьютер. */
 const BOOST_VRAM_RESERVE = 2500;
 const BOOST_RAM_RESERVE = 4096;
+const BOOST_NVIDIA = 'Работает только с видеокартами NVIDIA.';
+const BOOST_UPDATE = 'обновите llama.cpp в настройках, раздел «Локальная модель».';
 const BOOST_DENSE = 'Эта модель его не поддерживает: нужна модель с A в названии, например A3B.';
 const BOOST_FITS = 'Не нужно: модель целиком помещается в видеопамять.';
 
@@ -49,19 +52,20 @@ const KEEP_MIN = 2000;
 /** Сколько места на диске должно быть свободно: длинный разговор занимает несколько гигабайт. */
 const KEEP_DISK = 10 * 2 ** 30;
 
-/** Знает ли эта сборка llama.cpp кэш экспертов: старая с незнакомым параметром не запустится. */
-const knowsCache = new Map<string, boolean>();
-async function engineKnowsCache(server: string): Promise<boolean> {
-  const key = `${server}|${fs.statSync(server).mtimeMs}`;
-  if (!knowsCache.has(key)) {
+/** Знает ли эта сборка llama.cpp параметр запуска: старая с незнакомым параметром не запустится. */
+const helpCache = new Map<string, string>();
+async function engineKnows(server: string, flag: string): Promise<boolean> {
+  const st = fs.statSync(server);
+  const key = `${server}|${st.mtimeMs}|${st.size}`;
+  if (!helpCache.has(key)) {
     const help = await new Promise<string>((resolve) =>
       execFile(server, ['--help'], { encoding: 'utf8', windowsHide: true, timeout: 15_000, maxBuffer: 4 << 20 }, (_e, out) => resolve(out ?? '')),
     );
     // Пусто — не ответил вовремя: в другой раз спросим снова
     if (!help) return false;
-    knowsCache.set(key, help.includes('--moe-cache-mib'));
+    helpCache.set(key, help);
   }
-  return knowsCache.get(key)!;
+  return helpCache.get(key)!.includes(flag);
 }
 
 /** «Qwen4-35B-A3B-Heretic-IQ3_M.gguf» → «Qwen4 35B A3B Heretic» */
@@ -102,6 +106,8 @@ export class Llama {
   modelMb?: number;
   /** Видеокарта есть, но модель целиком работает на процессоре (движок не подошёл, старый драйвер…). */
   onCpu = false;
+  /** С этой сборкой llama.cpp видеокарта не справилась: до закрытия Synapane модель сразу запускается на процессоре. */
+  private cpuOnlyWith = '';
   private waking: Promise<void> | null = null;
 
   private cfg: LlamaConfig;
@@ -154,12 +160,13 @@ export class Llama {
   }
 
   /**
-   * Размер кэша экспертов или причина, почему он не нужен. Кэш занимает место в видеопамяти, и часть модели
-   * переезжает в оперативную: не хватит её — модель читается с диска, и ответы замедляются в разы.
+   * Параметры ускорения или причина, почему оно не нужно. Свежий llama.cpp сам подбирает кэш экспертов и размер
+   * порций под свободную память. В старом размер кэша считаем сами: он занимает место в видеопамяти, и часть модели
+   * переезжает в оперативную; не хватит её — модель читается с диска, и ответы замедляются в разы.
    */
-  private async cacheFor(): Promise<number | string> {
+  private async cacheFor(): Promise<string[] | string> {
     const g = gpuSummary();
-    if (!g?.nvidia) return 'Работает только с видеокартами NVIDIA.';
+    if (!g?.nvidia) return BOOST_NVIDIA;
     // Человек сам разложил модель по памяти
     if (this.cfg.args.some((a) => /^(-ngl|--gpu-layers|--n-gpu-layers|-n?cmoe|--(n-)?cpu-moe|-ot|--override-tensor|--moe-cache.*|-fit|--fit)$/.test(a)))
       return 'В config.json заданы свои параметры запуска.';
@@ -169,16 +176,26 @@ export class Llama {
     if (!m) return 'Не удалось узнать объём видеопамяти.';
     const free = m.total - m.used - size.rest - BOOST_VRAM_RESERVE;
     if (size.experts <= free) return BOOST_FITS;
+    if (await engineKnows(this.cfg.server, '--moe-cache-fit')) return ['--moe-cache-fit'];
     const cache = Math.round(m.total / 4);
     const ram = size.experts - Math.max(0, free - cache) + BOOST_RAM_RESERVE;
     const freeRam = os.freemem() / 1048576;
-    if (ram > freeRam) return `Не хватает оперативной памяти: нужно ${Math.ceil(ram / 1024)} ГБ, свободно ${Math.floor(freeRam / 1024)} ГБ.`;
-    if (!(await engineKnowsCache(this.cfg.server))) return 'Установленный llama.cpp его не поддерживает, нужна более новая версия.';
-    return cache;
+    if (ram > freeRam) return `Не хватает оперативной памяти: нужно ${Math.ceil(ram / 1024)} ГБ, свободно ${Math.floor(freeRam / 1024)} ГБ. Новая сборка подбирает размер сама: ${BOOST_UPDATE}`;
+    if (!(await engineKnows(this.cfg.server, '--moe-cache-mib'))) return `Установленный llama.cpp его не поддерживает, ${BOOST_UPDATE}`;
+    return ['--moe-cache-mib', String(cache)];
   }
 
-  /** noBoost: с ускорением модель только что не запустилась, пробуем без него. */
-  async start(noBoost = false): Promise<void> {
+  /** Сборка llama.cpp: после обновления файл другой, и видеокарте снова даём шанс. */
+  private engineKey(): string {
+    try {
+      return `${this.cfg.server}|${fs.statSync(this.cfg.server).mtimeMs}`;
+    } catch {
+      return '';
+    }
+  }
+
+  /** noBoost: с ускорением модель только что не запустилась, пробуем без него. noGpu — без видеокарты. */
+  async start(noBoost = false, noGpu = !!this.cpuOnlyWith && this.cpuOnlyWith === this.engineKey()): Promise<void> {
     this.startedAt = Date.now();
     this.port = this.cfg.port;
     const first = await this.health();
@@ -235,11 +252,13 @@ export class Llama {
     if (noBoost) this.boosted = { on: false, why: 'С ним эта модель не запустилась.' };
     else if (this.boost) {
       const cache = await this.cacheFor().catch(() => 'Не удалось проверить модель.');
-      this.boosted = typeof cache === 'number' ? { on: true } : { on: false, why: cache };
+      this.boosted = typeof cache === 'string' ? { on: false, why: cache } : { on: true };
       // Модели оно просто не нужно — об этом сказано в настройках, уведомлять при каждой загрузке незачем
-      if (typeof cache === 'string' && cache !== BOOST_DENSE && cache !== BOOST_FITS) this.notice ??= `Ускорение не включилось. ${cache}`;
-      if (typeof cache === 'number') args.push('--moe-cache-mib', String(cache));
+      if (typeof cache === 'string' && ![BOOST_DENSE, BOOST_FITS, BOOST_NVIDIA].includes(cache)) this.notice ??= `Ускорение не включилось. ${cache}`;
+      if (typeof cache !== 'string') args.push(...cache);
     }
+
+    if (noGpu) args.push('--device', 'none');
 
     this.gpuBefore = (await gpuMemory())?.used;
     this.modelMb = undefined;
@@ -247,7 +266,13 @@ export class Llama {
     const log = fs.createWriteStream(this.logFile);
     log.write(`> ${this.cfg.server} ${args.join(' ')}\n\n`);
     this.spawned = true;
-    this.child = spawn(this.cfg.server, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      this.child = spawn(this.cfg.server, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      // Испорченный файл Windows отказывается запускать сразу, без события error
+      log.end();
+      return this.fail(`Не удалось запустить llama-server: ${(e as Error).message}`);
+    }
     // Пониженный приоритет: пока модель читается с диска, компьютер, музыка и игры не подтормаживают.
     // Видеокарте это не мешает, ответы не замедляются.
     try {
@@ -272,7 +297,8 @@ export class Llama {
       log.end();
       this.child = null;
       if (this.stopping) return;
-      this.fail(`Модель неожиданно остановилась (код ${code}).`, this.tail.slice(-12).join('\n'));
+      const why = whyNoStart();
+      this.fail(why ? `Модель не запускается: ${why}.` : `Модель неожиданно остановилась (код ${code}).`, this.tail.slice(-12).join('\n'));
     });
     this.child.on('error', (e) => this.fail(`Не удалось запустить llama-server: ${e.message}`));
 
@@ -288,7 +314,7 @@ export class Llama {
       // Полоска: по времени прошлой загрузки, но не меньше пройденного этапа и не дальше следующего
       const FLOOR = [0, 0.03, 0.85, 0.9, 0.96];
       const CEIL = [0.05, 0.84, 0.89, 0.95, 0.99];
-      const MESSAGE = ['Запускаю llama-server…', 'Читаю модель с диска…', 'Готовлю память модели…', 'Подключаю зрение модели…', 'Почти готово…'];
+      const MESSAGE = ['Запускаю llama-server…', 'Читаю модель с диска…', 'Готовлю контекст…', 'Подключаю зрение модели…', 'Почти готово…'];
       const p = this.phase;
       this.status = {
         state: 'loading',
@@ -302,7 +328,24 @@ export class Llama {
       this.tail = [];
       this.status = { state: 'loading', progress: 0, message: 'Запускаю модель без ускорения…' };
       this.startedAt = Date.now();
-      await this.start(true);
+      return this.start(true);
+    }
+    // Драйверы AMD и Intel бывают старыми, и с ними движок падает при загрузке. Лучше медленно, чем никак
+    const failed = this.status as ModelStatus;
+    const g = gpuSummary();
+    if (failed.state !== 'error' || noGpu || g?.nvidia || whyNoStart() || this.cfg.args.some((a) => /^(-dev|--device)$/.test(a))) return;
+    this.notice = `${g ? `Видеокарта ${g.name}` : 'Видеокарта'} не справилась с моделью, поэтому она работает на процессоре и отвечает медленно. Обновите драйвер видеокарты.`;
+    this.tail = [];
+    this.status = { state: 'loading', progress: 0, message: 'Запускаю модель на процессоре…' };
+    this.startedAt = Date.now();
+    await this.start(noBoost, true);
+    if ((this.status as ModelStatus).state === 'ready') {
+      this.cpuOnlyWith = this.engineKey();
+      this.onCpu = true;
+    } else if ((this.status as ModelStatus).state === 'error') {
+      // Дело не в видеокарте: показываем первую причину
+      this.notice = undefined;
+      this.status = failed;
     }
   }
 
@@ -379,6 +422,7 @@ export class Llama {
    * Ждёт, пока модель снова загрузится (или не сможет).
    */
   async restart(scale: number, notice?: string) {
+    if (this.status.state === 'ready' && this.status.idle) return this.keepScale(scale);
     if (!this.spawned) {
       this.notice = 'Модель запущена не через Synapane, новые настройки включатся при следующем запуске ярлыком.';
       this.scale = scale;
@@ -462,15 +506,37 @@ export class Llama {
    * Новые пути и параметры после первоначальной настройки: останавливаем модель (если запускали мы) и
    * запускаем заново с новыми. Не ждёт конца загрузки — окно следит через /api/status.
    */
-  async reconfigure(cfg: LlamaConfig, modelName: string, scale: number) {
+  async reconfigure(cfg: LlamaConfig, modelName: string, scale: number, load = true) {
     await this.falling;
     if (this.child) await this.kill();
     this.dropChat();
     this.cfg = cfg;
     this.modelName = modelName;
     this.scale = scale;
+    if (!load) {
+      await this.idle();
+      // Модель только что выбрали: экран «С какой моделью работать?» не нужен
+      if (this.status.state === 'ready') delete this.status.idle;
+      return;
+    }
     this.status = { state: 'loading', progress: 0, message: 'Запускаю модель…' };
     this.start().catch((e) => this.fail(String(e)));
+  }
+
+  /** Перед заменой файлов движка: выгрузить модель, если она запущена. Причина, почему нельзя, или null. */
+  async freeEngine(): Promise<string | null> {
+    return this.child ? this.unload() : null;
+  }
+
+  /** Другая сборка llama.cpp: работающую модель перезапускаем на ней, спящая возьмёт её, когда проснётся. */
+  async changeServer(cfg: LlamaConfig) {
+    helpCache.clear();
+    if (this.status.state === 'ready' && this.status.asleep) {
+      this.dropChat();
+      this.cfg = cfg;
+      return;
+    }
+    await this.reconfigure(cfg, this.modelName, this.scale);
   }
 
   /** Остановить процесс модели и дождаться, пока он освободит порт и видеопамять. */
@@ -497,6 +563,13 @@ export class Llama {
     await this.kill();
     this.status = { ...ready, asleep: true };
     return null;
+  }
+
+  /** Новый размер памяти для выгруженной модели: применится, когда её загрузят. */
+  keepScale(scale: number) {
+    if (scale !== this.scale) this.dropChat();
+    this.scale = scale;
+    if (this.status.state === 'ready') this.status = { ...this.status, contextSize: this.cfg.contextSize * scale };
   }
 
   /**

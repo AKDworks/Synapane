@@ -3,12 +3,21 @@
  * Выполняет инструменты помощник (server/agent.ts) — строго внутри выбранной папки.
  */
 import type { ApiMessage, ApiTool, StoredMessage, ToolRun } from './api/types';
+import { TASKS, TASKS_TOOL, currentTask, tasksIn } from './tasks';
 
 /**
  * Запасной предел шагов в одном ответе. Обычно работу останавливает не он, а защита от зацикливания:
  * одно и то же действие без изменений между ними или ошибки подряд.
  */
 export const MAX_AGENT_STEPS = 300;
+/** То же в ночном режиме: написать «продолжай» некому. */
+export const MAX_NIGHT_STEPS = 3000;
+/** Сколько ночью ждём ответа человека на вопрос агента. */
+export const NIGHT_WAIT_MS = 60_000;
+export const NIGHT_DENIED =
+  'Пользователя нет рядом (ночной режим), разрешить это действие некому. Обойдись без него и продолжай остальную работу, а в конце напиши, что осталось сделать.';
+/** Так ночью начинается сообщение вместо пользовательского «продолжай». */
+export const NIGHT_GO = 'Продолжай работу.';
 /** Сколько раз подряд одинаковое действие (без изменений файлов между ними) — и стоп. На 2-м модель предупреждаем. */
 export const LOOP_REPEATS = 3;
 /** Сколько ошибок инструментов подряд — и стоп. */
@@ -31,11 +40,11 @@ export const DOC_TOOLS: ApiTool[] = [
     type: 'function',
     function: {
       name: 'make_presentation',
-      description: 'Презентация PowerPoint (.pptx); первый слайд — титульный (title, subtitle).',
+      description: 'Презентация PowerPoint (.pptx). Титульный слайд делается сам из title и subtitle и входит в число слайдов: просят 3 — в slides пиши 2.',
       parameters: {
         type: 'object',
         properties: {
-          path: str('Имя файла .pptx'),
+          path: str('Имя файла .pptx — то, что просили'),
           title: str(),
           subtitle: str(),
           theme: { type: 'string', enum: ['light', 'dark'] },
@@ -53,7 +62,7 @@ export const DOC_TOOLS: ApiTool[] = [
             },
           },
         },
-        required: ['title', 'slides'],
+        required: ['path', 'title', 'slides'],
       },
     },
   },
@@ -65,7 +74,7 @@ export const DOC_TOOLS: ApiTool[] = [
       parameters: {
         type: 'object',
         properties: {
-          path: str('Имя файла'),
+          path: str('Имя файла — то, что просили'),
           format: { type: 'string', enum: ['docx', 'pdf'] },
           title: str(),
           blocks: {
@@ -83,7 +92,7 @@ export const DOC_TOOLS: ApiTool[] = [
             },
           },
         },
-        required: ['title', 'blocks'],
+        required: ['path', 'title', 'blocks'],
       },
     },
   },
@@ -95,23 +104,24 @@ export const DOC_TOOLS: ApiTool[] = [
       parameters: {
         type: 'object',
         properties: {
-          path: str('Имя файла .xlsx'),
+          path: str('Имя файла .xlsx — то, что просили'),
           sheets: {
             type: 'array',
             items: { type: 'object', properties: { name: str(), rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } } }, required: ['rows'] },
           },
         },
-        required: ['sheets'],
+        required: ['path', 'sheets'],
       },
     },
   },
 ];
 
 /** Нарисовать картинку моделью для картинок. Есть везде, когда такая модель скачана и о картинке речь. */
+export const DRAW = 'draw_image';
 export const IMAGE_TOOL: ApiTool = {
   type: 'function',
   function: {
-    name: 'draw_image',
+    name: DRAW,
     description:
       'Нарисовать картинку. Пользователь сразу увидит её в чате, повторять её в ответе не нужно. Чтобы что-то поменять — нарисуй заново с исправленным описанием.',
     parameters: {
@@ -142,6 +152,53 @@ export const MEMORY_TOOL: ApiTool = {
   },
 };
 
+/** Интернет: есть в любом чате, пока он включён под полем ввода. */
+export const WEB_TOOLS: ApiTool[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Поиск в интернете: заголовки, адреса и отрывки. Подробности — открой страницу через web_open.',
+      parameters: { type: 'object', properties: { query: str('Короткий запрос ключевыми словами') }, required: ['query'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_open',
+      description: 'Прочитать страницу по адресу; длинная — частями.',
+      parameters: { type: 'object', properties: { url: str(), part: { type: 'integer', description: 'Номер части, с 1' } }, required: ['url'] },
+    },
+  },
+];
+export const WEB_TOOL_NAMES = new Set(WEB_TOOLS.map((t) => t.function.name));
+
+/** Адрес без мелочей, которые не меняют страницу: для сравнения и подписи. */
+const bareUrl = (url: string) => url.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/#.*$/, '').replace(/\/+$/, '');
+
+/**
+ * Встречался ли адрес в разговоре: в сообщениях человека, в поиске или на открытой странице.
+ * Незнакомый модель составила сама. В такой адрес чужая страница может уговорить её вписать
+ * что-нибудь из разговора, поэтому про него спрашиваем человека.
+ */
+export function urlSeen(url: string, messages: StoredMessage[]): boolean {
+  const u = bareUrl(url);
+  if (!u) return false;
+  // Русские адреса модель пишет то буквами, то кодом (%D0%9B…)
+  const forms = new Set([u]);
+  for (const f of [decodeURI, encodeURI]) {
+    try {
+      forms.add(f(u));
+    } catch {
+      // такой записи у адреса нет
+    }
+  }
+  const has = (t?: string) => !!t && [...forms].some((f) => t.includes(f));
+  return messages.some(
+    (m) => (m.role === 'user' && has(m.content)) || m.steps?.some((s) => has(s.note) || s.calls.some((c) => WEB_TOOL_NAMES.has(c.name) && has(c.output))),
+  );
+}
+
 export const AGENT_TOOLS: ApiTool[] = [
   ...DOC_TOOLS,
   {
@@ -161,6 +218,18 @@ export const AGENT_TOOLS: ApiTool[] = [
         type: 'object',
         properties: { path: str(), offset: { type: 'integer' }, limit: { type: 'integer' } },
         required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_files',
+      description: 'Найти текст внутри файлов: вернёт файлы и номера строк.',
+      parameters: {
+        type: 'object',
+        properties: { query: str('Обычный текст, не regex; варианты через |'), path: str('Подпапка или файл'), ext: str('Только такие файлы: ts,css') },
+        required: ['query'],
       },
     },
   },
@@ -243,6 +312,7 @@ export const AGENT_TOOLS: ApiTool[] = [
       parameters: { type: 'object', properties: { id: str() }, required: ['id'] },
     },
   },
+  TASKS_TOOL,
 ];
 
 /** Агент без документов: их описания длинные, подключаем, только когда о документах речь. */
@@ -257,6 +327,17 @@ export function parseArgs(raw: string): Record<string, unknown> {
     return {};
   }
 }
+
+/** Вызов пришёл не целиком: выполнять его нельзя, модель должна прислать его заново. */
+export function brokenArgs(raw: string): boolean {
+  try {
+    JSON.parse(raw || '{}');
+    return false;
+  } catch {
+    return true;
+  }
+}
+export const BROKEN_CALL = 'Вызов пришёл не целиком: аргументы — оборванный или неверный JSON, ничего не выполнено. Пришли вызов заново. Если текст очень длинный, запиши файл частями: сначала начало, потом дополняй через edit_file.';
 
 /** Путь из недописанных аргументов (пока модель ещё пишет вызов). */
 function partialPath(raw: string): string | undefined {
@@ -276,8 +357,10 @@ export const plural = (n: number, one: string, few: string, many: string) => {
 };
 const lines = (n: number) => plural(n, 'строка', 'строки', 'строк');
 
-export type ToolKind = 'list' | 'read' | 'write' | 'edit' | 'delete' | 'move' | 'command' | 'output' | 'stop' | 'doc' | 'image' | 'memory' | 'other';
+export type ToolKind = 'tasks' | 'grep' | 'list' | 'read' | 'write' | 'edit' | 'delete' | 'move' | 'command' | 'output' | 'stop' | 'doc' | 'image' | 'memory' | 'search' | 'page' | 'other';
 const KINDS: Record<string, ToolKind> = {
+  [TASKS]: 'tasks',
+  search_files: 'grep',
   list_files: 'list',
   read_file: 'read',
   write_file: 'write',
@@ -292,6 +375,8 @@ const KINDS: Record<string, ToolKind> = {
   make_spreadsheet: 'doc',
   draw_image: 'image',
   remember: 'memory',
+  web_search: 'search',
+  web_open: 'page',
 };
 export function toolKind(name: string): ToolKind {
   return KINDS[name] ?? 'other';
@@ -332,6 +417,31 @@ export function describeRun(r: ToolRun): { title: string; meta?: string } {
     if (i.processId && i.url) return { title: `Запустил ${cmd}`, meta: i.url.replace(/^https?:\/\//, '') };
     if (i.processId) return { title: `Запустил в фоне ${cmd}` };
     return { title: `Выполнил ${cmd}` };
+  }
+  if (kind === 'tasks') return { title: r.status === 'error' ? 'Не получилось показать список задач' : 'Обновил список задач' };
+  if (kind === 'grep') {
+    const q = shortCommand(typeof a.query === 'string' ? a.query : '');
+    if (r.status === 'error') return { title: `Не удалось найти: ${q}`, meta: firstLine.slice(0, 58) };
+    if (r.status === 'stopped') return { title: 'Остановлено: поиск в файлах' };
+    if (r.status === 'done') return { title: `Искал в файлах: ${q}`, meta: i.entries ? plural(i.entries, 'строка', 'строки', 'строк') : 'ничего не нашлось' };
+    return { title: q ? `Ищу в файлах: ${q}…` : 'Ищу в файлах…' };
+  }
+  if (kind === 'search') {
+    const q = shortCommand(typeof a.query === 'string' ? a.query : '');
+    if (r.status === 'error') return { title: `Не удалось найти: ${q}` };
+    if (r.status === 'stopped') return { title: 'Остановлено: поиск' };
+    if (r.status === 'done') return { title: `Искал: ${q}`, meta: i.entries ? plural(i.entries, 'ссылка', 'ссылки', 'ссылок') : 'ничего не нашлось' };
+    return { title: q ? `Ищу: ${q}…` : 'Ищу в интернете…' };
+  }
+  if (kind === 'page') {
+    const url = bareUrl(typeof a.url === 'string' ? a.url : '');
+    const site = url.split(/[/?]/)[0] || 'страницу';
+    if (r.status === 'pending') return { title: `Открыть ${shortCommand(url)}?` };
+    if (r.status === 'denied') return { title: `Не открыл ${site}`, meta: 'отклонено' };
+    if (r.status === 'error') return { title: `Не удалось открыть ${site}` };
+    if (r.status === 'stopped') return { title: `Остановлено: ${site}` };
+    if (r.status === 'done') return { title: `Прочитал ${site}`, meta: i.links?.[0]?.title };
+    return { title: `Читаю ${site}…` };
   }
   // Сам факт не показываем: память видна только в файле data/memory.json
   if (kind === 'memory') {
@@ -415,6 +525,16 @@ function outputFor(r: ToolRun): string {
   return 'Остановлено пользователем.';
 }
 
+/** Через сколько шагов без отметок напоминаем модели про список задач. */
+const TASKS_REMIND = 4;
+/** На каком шаге спросить про список, если работа долгая, а его всё нет. */
+const TASKS_OFFER = 6;
+
+/** Короткие тексты прошлых правок оставляем: памяти почти не занимают, а модель видит, как выглядит настоящий вызов. */
+const OLD_TEXT_CHARS = 300;
+/** Пометка прежних версий вместо текста: осталась в старых чатах. */
+const HIDDEN_MARK = /^\s*\([^()\n]*(?:текст скрыт|скрыто)[^()\n]*\)\s*$/;
+
 /**
  * Шаги агента → сообщения для модели (assistant с tool_calls + ответы tool).
  * В прошлых ответах (compact) прячем содержимое записанных и прочитанных файлов — оно устарело
@@ -426,19 +546,18 @@ export function agentApiMessages(m: StoredMessage, compactAll: boolean | number,
   const steps = m.steps ?? [];
   // Число — «сжать всё, кроме последних N шагов» (память кончается посреди долгого ответа агента)
   const keep = typeof compactAll === 'number' ? compactAll : compactAll ? 0 : Infinity;
+  let silent = 0;
   for (const [i, s] of steps.entries()) {
     const compact = i < steps.length - keep;
+    silent = s.calls.some((c) => c.name === TASKS) ? 0 : silent + 1;
     out.push({
       role: 'assistant',
       content: compact && hard && s.content.length > 200 ? s.content.slice(0, 200) + '…' : s.content,
       tool_calls: s.calls.map((c) => {
         const a = parseArgs(c.arguments);
-        if (compact && c.name === 'write_file' && typeof a.content === 'string')
-          a.content = `(${lines(a.content.split('\n').length)} — текст скрыт, перечитай файл, если нужно)`;
-        if (compact && c.name === 'edit_file') {
-          if (typeof a.old_text === 'string') a.old_text = '(скрыто)';
-          if (typeof a.new_text === 'string') a.new_text = '(скрыто — перечитай файл, если нужно)';
-        }
+        // Длинный текст убираем совсем, без пометок вроде «(скрыто)»: модель копировала их и записывала в файлы
+        if (compact)
+          for (const k of ['content', 'old_text', 'new_text']) if (typeof a[k] === 'string' && (a[k].length > OLD_TEXT_CHARS || HIDDEN_MARK.test(a[k]))) delete a[k];
         return { id: c.id, type: 'function' as const, function: { name: c.name, arguments: JSON.stringify(a) } };
       }),
     });
@@ -446,6 +565,9 @@ export function agentApiMessages(m: StoredMessage, compactAll: boolean | number,
       let content = outputFor(c);
       if (compact && c.name === 'read_file' && c.status === 'done')
         content = content.split('\n')[0] + '\n(текст скрыт — перечитай файл, если нужно)';
+      // Прочитанные страницы: адрес остаётся, при надобности модель откроет её снова
+      if (compact && c.name === 'web_open' && c.status === 'done') content = content.split('\n').slice(0, 2).join('\n') + '\n(текст скрыт — открой снова, если нужно)';
+      if (compact && c.name === 'search_files' && content.length > 800) content = content.slice(0, 800) + '…';
       // Старый вывод команд: хватит конца (там итог или ошибка)
       if (compact && (c.name === 'run_command' || c.name === 'read_output') && content.length > 800)
         content = '…' + content.slice(-800);
@@ -453,11 +575,46 @@ export function agentApiMessages(m: StoredMessage, compactAll: boolean | number,
       if (compact && hard && content.length > 200) content = content.split('\n')[0].slice(0, 200) + ' (подробности скрыты)';
       out.push({ role: 'tool', tool_call_id: c.id, content });
     }
+    // Модель увлеклась и забыла про список: иначе все отметки появятся разом в самом конце
+    if (!compact && silent && silent % TASKS_REMIND === 0 && s.calls.length) {
+      const tasks = tasksIn(steps.slice(0, i + 1), m.tasks);
+      const now = tasks[currentTask(tasks)];
+      if (now) out[out.length - 1].content += `\n\n(Список задач давно не менялся, сейчас в нём «${now.text}». Уже готово? Отметь через update_tasks.)`;
+    }
+    if (!compact && i + 1 === TASKS_OFFER && s.calls.length) {
+      const sofar = steps.slice(0, i + 1);
+      const work = sofar.flatMap((x) => x.calls).filter((c) => WRITE_TOOLS.has(c.name) || COMMAND_TOOLS.has(c.name)).length;
+      if (work >= 4 && !m.tasks && !sofar.some((x) => x.calls.some((c) => c.name === TASKS)))
+        out[out.length - 1].content += '\n\n(Работа получается долгой. Впереди ещё несколько этапов — покажи список через update_tasks, сделанное сразу отметь.)';
+    }
     // Пользователь дописал по ходу работы — модель видит это сразу после результатов шага
-    if (s.note) out.push({ role: 'user', content: s.note });
+    // Правка меняет и оставшуюся работу: без напоминания список задач остаётся старым
+    if (s.note) {
+      const listed = tasksIn(steps.slice(0, i + 1), m.tasks).some((t) => t.status !== 'done');
+      out.push({ role: 'user', content: s.note + (listed ? '\n\n(Это правка по ходу работы. Сначала пришли новый список задач через update_tasks с её учётом, потом продолжай.)' : '') });
+    }
   }
-  if (m.content || !m.steps?.length) out.push({ role: 'assistant', content: m.content });
+  const content = saidBy(m);
+  if (content || !m.steps?.length) out.push({ role: 'assistant', content });
   return out;
+}
+
+/** Что сказала сама модель: текст ошибки дописал Synapane, ей его показывать как её слова нельзя. */
+export function saidBy(m: StoredMessage): string {
+  // Пустые ответы многие модели в истории не принимают
+  if (!m.content.trim()) return m.steps?.length ? '' : m.stopped ? '(Ответ остановлен.)' : '(Пустой ответ.)';
+  const at = m.cut ? m.content.lastIndexOf(ERROR_MARK) : -1;
+  if (at < 0) return m.content;
+  return m.content.slice(0, at) || (m.steps?.length ? '' : '(Ответ оборвался из-за ошибки.)');
+}
+export const ERROR_MARK = '\n\n**Ошибка:** ';
+
+/** Работа с инструментами оборвалась, её можно продолжить с того же места. */
+export function canResume(m: StoredMessage): boolean {
+  if (!m.steps?.length || m.undone) return false;
+  if (m.stopped || m.cut || m.content.startsWith(ERROR_MARK)) return true;
+  // Окно закрыли посреди работы: итогового текста нет (картинка сама и есть ответ)
+  return !m.content && !m.steps.at(-1)!.calls.every((c) => c.name === DRAW);
 }
 
 /** Сколько символов занимает ответ вместе с шагами агента (для окна «Контекст»). */

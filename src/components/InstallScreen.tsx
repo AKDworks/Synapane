@@ -89,8 +89,8 @@ export function InstallScreen({ installed: initiallyInstalled }: { installed: bo
           <>
             <h1>Открыл в браузере</h1>
             <p className="install-lead">
-              Synapane открылся вкладкой в вашем обычном браузере. Эту вкладку можно закрыть — ярлык Synapane дальше
-              тоже будет открывать браузер. Вернуть отдельное окно можно в Настройках → Общие.
+              Ярлык Synapane теперь открывает браузер, эту вкладку можно закрыть. Вернуть отдельное окно можно в
+              Настройках → Общие.
             </p>
           </>
         ) : state === 'done' ? (
@@ -105,24 +105,24 @@ export function InstallScreen({ installed: initiallyInstalled }: { installed: bo
         ) : (
           <>
             <h1>Установите Synapane как приложение</h1>
-            <p className="install-lead">Один клик, и Synapane работает как настоящая программа, а не вкладка браузера.</p>
+            <p className="install-lead">Отдельное окно вместо вкладки браузера.</p>
             <ul className="install-points">
               <li>
                 <I.AppWindow size={18} />
                 <span>
-                  <b>Своё окно</b> без адресной строки, вкладок и кнопок браузера. Только чат.
+                  <b>Своё окно</b> без адресной строки и вкладок
                 </span>
               </li>
               <li>
                 <I.CursorClick size={18} />
                 <span>
-                  <b>Запуск одним ярлыком:</b> модель загружается, и сразу открывается окно.
+                  <b>Один ярлык</b> запускает и модель, и окно
                 </span>
               </li>
               <li>
                 <I.PushPin size={18} />
                 <span>
-                  <b>Свой значок и имя</b> в панели задач — Synapane не теряется среди вкладок.
+                  <b>Свой значок</b> в панели задач
                 </span>
               </li>
             </ul>
@@ -140,7 +140,7 @@ export function InstallScreen({ installed: initiallyInstalled }: { installed: bo
                 «Приложение доступно» → «Установить». Или меню «…» → «Приложения» → «Установить Synapane».
               </p>
             ) : (
-              <p className="install-note">Ничего не скачивается: Synapane уже на вашем компьютере.</p>
+              <p className="install-note">Установка локальная, ничего не скачивается.</p>
             )}
           </>
         )}

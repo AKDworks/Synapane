@@ -2,7 +2,50 @@
  * ТЕМА SYNAPANE — все цвета, шрифты, отступы и скругления здесь.
  * Хочешь поменять вид — меняй значения в этом файле.
  * Светлая тема и Dark (почти чёрная) — блоки [data-theme='light'] и [data-theme='black'] ниже: в них только цвета, размеры общие.
+ * Остальные темы — в themes.css.
  */
+
+/* Segoe UI из Windows: строка той же высоты, что у Inter, буквы посередине (как в fonts.ts) */
+@font-face {
+  font-family: 'Segoe UI Synapane';
+  src: local('Segoe UI');
+  font-weight: 400;
+  font-style: normal;
+  ascent-override: 95.5%;
+  descent-override: 25.5%;
+}
+@font-face {
+  font-family: 'Segoe UI Synapane';
+  src: local('Segoe UI Semibold');
+  font-weight: 600;
+  font-style: normal;
+  ascent-override: 95.5%;
+  descent-override: 25.5%;
+}
+@font-face {
+  font-family: 'Segoe UI Synapane';
+  src: local('Segoe UI Bold');
+  font-weight: 700;
+  font-style: normal;
+  ascent-override: 95.5%;
+  descent-override: 25.5%;
+}
+@font-face {
+  font-family: 'Segoe UI Synapane';
+  src: local('Segoe UI Italic');
+  font-weight: 400;
+  font-style: italic;
+  ascent-override: 95.5%;
+  descent-override: 25.5%;
+}
+@font-face {
+  font-family: 'Segoe UI Synapane';
+  src: local('Segoe UI Bold Italic');
+  font-weight: 700;
+  font-style: italic;
+  ascent-override: 95.5%;
+  descent-override: 25.5%;
+}
 
 :root,
 [data-theme='dark'] {
@@ -15,6 +58,7 @@
   --text-2xs: 11px;            /* значки клавиш, крошечные метки */
   --text-xs: 12px;
   --text-sm: 13.5px;
+  --text-heading: 17px;         /* заголовки разделов в настройках и списков на страницах */
   --text-md: 15px;
   --text-chat: 16.5px;
   --text-chat-sm: 15px;
@@ -49,7 +93,6 @@
 
   /* ---------- Акцент ---------- */
   --accent: #d97757;            /* кнопка отправки, логотип, переключатели */
-  --accent-hover: #c6613f;
   --accent-soft: rgba(217, 119, 87, 0.14);
   --danger: #e5665a;
   --danger-soft: rgba(229, 102, 90, 0.14);
@@ -104,7 +147,7 @@
   --gpu-model: var(--voice);    /* синий, как полоска контекста */
   --gpu-other: #8a8780;
   --toolbar-h: 40px;           /* строка под полем ввода (проект, модель, контекст) */
-  --header-h: 52px;            /* высота шапки чата и шапки панели артефакта — линия идёт одна через всё окно */
+  --header-h: 45px;            /* высота шапки чата и шапки панели артефакта — линия идёт одна через всё окно */
   --chat-width: 768px;          /* ширина колонки сообщений */
 
   /* ---------- Тени ---------- */
@@ -162,6 +205,7 @@
   --border-strong: rgba(255, 255, 255, 0.18);
   --border-focus: rgba(255, 255, 255, 0.3);
 
+  --accent: #d97757;            /* повторён, чтобы образец темы в настройках был верным и поверх светлой */
   --gpu-other: #858585;
 
   --shadow-composer: 0 4px 20px rgba(0, 0, 0, 0.4);
@@ -194,7 +238,6 @@
   --knob: #ffffff;
 
   --accent: #c96442;
-  --accent-hover: #b4532f;
   --accent-soft: rgba(201, 100, 66, 0.12);
   --danger: #c43d31;
   --danger-soft: rgba(196, 61, 49, 0.1);

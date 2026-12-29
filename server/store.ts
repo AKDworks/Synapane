@@ -9,7 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { withDefaults, type Project, type Settings, type StoredChat } from '../src/api/types.ts';
+import { inSpace, spaceOf, withDefaults, type CloudChatCost, type Project, type Settings, type Space, type StoredChat } from '../src/api/types.ts';
 
 /** id попадает в имя файла — пускаем только безопасные символы. */
 export const safeId = (id: string) => /^[\w-]{1,80}$/.test(id);
@@ -50,6 +50,11 @@ function imageName(url: string): string | undefined {
   return IMAGE_NAME.test(name) ? name : undefined;
 }
 
+/** Прикреплённые документы лежат рядом: data/chats/docs/<хеш>.pdf */
+const DOC_TYPES = ['pdf', 'docx', 'xlsx', 'pptx'];
+const DOC_NAME = new RegExp(`^[a-f0-9]{32}\\.(${DOC_TYPES.join('|')})$`);
+const docNames = (c: StoredChat) => (c.messages ?? []).flatMap((m) => m.files ?? []).flatMap((f) => (f.doc && DOC_NAME.test(f.doc) ? [f.doc] : []));
+
 const imageNames = (c: StoredChat) => (c.messages ?? []).flatMap((m) => m.images ?? []).flatMap((u) => imageName(u) ?? []);
 
 export class Store {
@@ -58,14 +63,20 @@ export class Store {
   settings!: Settings;
   private chatsDir: string;
   private imagesDir: string;
+  private docsDir: string;
   private projectsDir: string;
   private settingsFile: string;
+  /** Сколько стоили удалённые чаты: без названий и текста, только суммы по дням. */
+  private goneFile: string;
+  private gone: Record<string, Omit<CloudChatCost, 'id' | 'title'>[]> = {};
 
   constructor(dataDir: string) {
     this.chatsDir = path.join(dataDir, 'chats');
     this.imagesDir = path.join(this.chatsDir, 'images');
+    this.docsDir = path.join(this.chatsDir, 'docs');
     this.projectsDir = path.join(dataDir, 'projects');
     this.settingsFile = path.join(dataDir, 'settings.json');
+    this.goneFile = path.join(dataDir, 'deleted-costs.json');
   }
 
   async load() {
@@ -83,12 +94,18 @@ export class Store {
       }
     }
     // Есть нечитаемый чат — ничего не убираем: картинки могут быть его
-    if (!chats.damaged) await this.removeLostImages();
+    if (!chats.damaged) await this.removeLostFiles();
     for (const p of (await readJsonDir<Project>(this.projectsDir)).items) if (safeId(p.id)) this.projects.set(p.id, p);
     try {
       this.settings = withDefaults(JSON.parse(await fs.readFile(this.settingsFile, 'utf8')));
     } catch {
       this.settings = withDefaults(null);
+    }
+    try {
+      const gone = JSON.parse(await fs.readFile(this.goneFile, 'utf8'));
+      if (gone && typeof gone === 'object') this.gone = gone;
+    } catch {
+      // платных чатов ещё не удаляли
     }
   }
 
@@ -100,17 +117,30 @@ export class Store {
     const data = Buffer.from(b64, 'base64');
     // Запись нестандартная, и точь-в-точь её не восстановить — оставляем картинку в чате
     if (!data.length || data.toString('base64') !== b64) return src;
-    const name = createHash('sha256').update(data).digest('hex').slice(0, 32) + '.' + (head[1] === 'jpeg' ? 'jpg' : head[1]);
-    const file = path.join(this.imagesDir, name);
+    return CHAT_IMAGES + (await this.keepFile(this.imagesDir, data, head[1] === 'jpeg' ? 'jpg' : head[1]));
+  }
+
+  private async keepFile(dir: string, data: Buffer, ext: string): Promise<string> {
+    const name = createHash('sha256').update(data).digest('hex').slice(0, 32) + '.' + ext;
+    const file = path.join(dir, name);
     const size = await fs.stat(file).then((s) => s.size, () => -1);
     if (size !== data.length) {
-      await fs.mkdir(this.imagesDir, { recursive: true });
+      await fs.mkdir(dir, { recursive: true });
       const tmp = `${file}.${randomUUID()}.tmp`;
       // flush: из чата картинка сейчас исчезнет, поэтому файл должен точно лечь на диск
       await fs.writeFile(tmp, data, { flush: true });
       await fs.rename(tmp, file);
     }
-    return CHAT_IMAGES + name;
+    return name;
+  }
+
+  /** Прикреплённый документ целиком. */
+  keepDoc(data: Buffer, ext: string) {
+    if (!DOC_TYPES.includes(ext)) throw new Error('Такой документ не сохраняется.');
+    return this.keepFile(this.docsDir, data, ext);
+  }
+  docFile(name: string): string | undefined {
+    return DOC_NAME.test(name) ? path.join(this.docsDir, name) : undefined;
   }
 
   /** Файл картинки по имени из ссылки. */
@@ -153,11 +183,13 @@ export class Store {
   /** Чат целиком, с картинками внутри — для экспорта. */
   withImages = (c: StoredChat) => this.mapImages(c, (url) => this.inlineImage(url));
 
-  /** Картинки, которых больше нет ни в одном чате (сообщение изменили, чат не сохранился). */
-  private async removeLostImages() {
-    const used = new Set([...this.chats.values()].flatMap(imageNames));
-    for (const f of await fs.readdir(this.imagesDir).catch(() => []))
-      if (f.endsWith('.tmp') || (IMAGE_NAME.test(f) && !used.has(f))) await fs.rm(path.join(this.imagesDir, f), { force: true }).catch(() => {});
+  /** Картинки и документы, которых больше нет ни в одном чате (сообщение изменили, чат не сохранился). */
+  private async removeLostFiles() {
+    for (const [dir, own, names] of [[this.imagesDir, IMAGE_NAME, imageNames], [this.docsDir, DOC_NAME, docNames]] as const) {
+      const used = new Set([...this.chats.values()].flatMap(names));
+      for (const f of await fs.readdir(dir).catch(() => []))
+        if (f.endsWith('.tmp') || (own.test(f) && !used.has(f))) await fs.rm(path.join(dir, f), { force: true }).catch(() => {});
+    }
   }
 
   /** Запись и удаление чатов — строго по очереди: иначе старая версия чата может лечь поверх новой. */
@@ -183,12 +215,20 @@ export class Store {
   private async removeChat(id: string) {
     const gone = this.chats.get(id);
     this.chats.delete(id);
+    const costs = gone ? this.costsOf(gone).filter((d) => d.cost) : [];
+    if (costs.length) {
+      this.gone[id] = costs.map(({ date, answers, cost }) => ({ date, answers, cost }));
+      await writeJson(this.goneFile, this.gone).catch(() => {});
+    }
     await fs.rm(path.join(this.chatsDir, id + '.json'), { force: true });
-    const names = gone ? imageNames(gone) : [];
-    if (!names.length) return;
-    // Картинки чата удаляем вместе с ним, если их нет в других чатах
-    const used = new Set([...this.chats.values()].flatMap(imageNames));
-    for (const n of names) if (!used.has(n)) await fs.rm(path.join(this.imagesDir, n), { force: true });
+    if (!gone) return;
+    // Картинки и документы чата удаляем вместе с ним, если их нет в других чатах
+    for (const [dir, names] of [[this.imagesDir, imageNames], [this.docsDir, docNames]] as const) {
+      const own = names(gone);
+      if (!own.length) continue;
+      const used = new Set([...this.chats.values()].flatMap(names));
+      for (const n of own) if (!used.has(n)) await fs.rm(path.join(dir, n), { force: true });
+    }
   }
 
   async deleteAllChats() {
@@ -200,15 +240,47 @@ export class Store {
     await writeJson(path.join(this.projectsDir, p.id + '.json'), p);
   }
 
-  /** Чаты проекта остаются, но выходят из него. */
-  async deleteProject(id: string) {
-    this.projects.delete(id);
-    await fs.rm(path.join(this.projectsDir, id + '.json'), { force: true });
+  /** Чаты проекта остаются, но выходят из него. Проект виден и в другом режиме — там он остаётся. */
+  async deleteProject(id: string, space: Space): Promise<{ gone: boolean }> {
+    const p = this.projects.get(id);
+    const other: Space = space === 'api' ? 'local' : 'api';
+    const stays = !!p && inSpace(p, space) && inSpace(p, other);
+    if (stays) await this.saveProject({ ...p, spaces: [other] });
+    else {
+      this.projects.delete(id);
+      await fs.rm(path.join(this.projectsDir, id + '.json'), { force: true });
+    }
     for (const c of this.chats.values()) {
-      if (c.projectId !== id) continue;
+      if (c.projectId !== id || (stays && spaceOf(c) !== space)) continue;
       const { projectId: _, ...rest } = c;
       await this.saveChat(rest);
     }
+    return { gone: !stays };
+  }
+
+  /** Сколько потрачено на каждый чат по API, по дням ответов. */
+  chatCosts(): CloudChatCost[] {
+    return [
+      ...[...this.chats.values()].flatMap((c) => this.costsOf(c)),
+      // Чат могли вернуть из файла — тогда он снова в общем списке
+      ...Object.entries(this.gone).flatMap(([id, days]) => (this.chats.has(id) ? [] : days.map((d) => ({ ...d, id, title: '', deleted: true })))),
+    ];
+  }
+
+  private costsOf(c: StoredChat): CloudChatCost[] {
+    const days = new Map<string, CloudChatCost>();
+    if (spaceOf(c) === 'api')
+      for (const m of c.messages ?? [])
+        // «Повторить ответ» тоже стоил денег: считаем все варианты
+        for (const v of [m, ...(m.versions ?? [])]) {
+          if (v.role !== 'assistant' || !v.stats) continue;
+          const date = new Date(v.createdAt || c.updatedAt).toLocaleDateString('sv-SE');
+          const d = days.get(date) ?? { id: c.id, title: c.title, date, answers: 0, cost: 0 };
+          d.answers++;
+          d.cost += v.stats.cost ?? 0;
+          days.set(date, d);
+        }
+    return [...days.values()];
   }
 
   async saveSettings(s: Settings) {

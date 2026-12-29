@@ -90,7 +90,7 @@ function Wave() {
 export function DrawingCard({ stage, step, steps, onStop }: { stage?: string; step?: number; steps?: number; onStop?: () => void }) {
   const pct = drawPercent(stage, step, steps);
   return (
-    <div className="image-drawing" style={{ width: imageBox('square').width }} role="status" aria-label="Рисую картинку">
+    <div className="image-drawing" style={{ width: imageBox('square').width }} role="status" aria-label="Рисую изображение">
       <div className="image-drawing-card" style={imageBox('square')}>
         <Wave />
       </div>
